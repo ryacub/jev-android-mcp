@@ -347,3 +347,50 @@ def test_merge_windows_leaves_out_the_picture_in_picture_window() -> None:
     observation = parse_observation(merged or "", "emulator-5554")
 
     assert [node.text for node in observation.nodes] == ["", "Library", "Serif"]
+
+
+SELECTED_NAV_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="" class="android.widget.FrameLayout" package="app" clickable="false"
+        enabled="true" focusable="false" selected="false" bounds="[0,0][1080,2400]">
+    <node text="Browse" class="android.widget.TextView" package="app" clickable="false"
+          enabled="true" focusable="false" selected="false" bounds="[40,100][300,200]" />
+    <node text="" class="android.view.View" package="app" clickable="true"
+          enabled="true" focusable="true" selected="false" bounds="[0,2127][216,2337]">
+      <node text="Anime" class="android.widget.TextView" package="app" clickable="false"
+            enabled="true" focusable="false" selected="false" bounds="[55,2248][160,2301]" />
+    </node>
+    <node text="" class="android.view.View" package="app" clickable="false"
+          enabled="true" focusable="true" selected="true" bounds="[648,2127][864,2337]">
+      <node text="" class="android.view.View" package="app" clickable="false"
+            enabled="true" focusable="false" selected="false" bounds="[682,2132][829,2258]" />
+      <node text="Browse" class="android.widget.TextView" package="app" clickable="false"
+            enabled="true" focusable="false" selected="false" bounds="[694,2248][817,2301]" />
+    </node>
+  </node>
+</hierarchy>
+"""
+
+
+def test_selected_navigation_item_gets_a_tap_action() -> None:
+    # Compose reports the selected bar item as selected and focusable, not clickable.
+    observation = parse_observation(SELECTED_NAV_XML, "emulator-5554")
+    taps = {a.label for a in observation.actions if a.operation == "TAP"}
+    selected = next(n for n in observation.nodes if n.selected)
+
+    assert taps == {"Anime", "Browse"}
+    assert any(a.node_id == selected.id for a in observation.actions if a.operation == "TAP")
+
+
+def test_selected_node_without_a_label_gets_no_tap_action() -> None:
+    xml = SELECTED_NAV_XML.replace(
+        'text="Browse" class="android.widget.TextView" package="app" clickable="false"\n'
+        '            enabled="true" focusable="false" selected="false" bounds="[694',
+        'text="" class="android.widget.TextView" package="app" clickable="false"\n'
+        '            enabled="true" focusable="false" selected="false" bounds="[694',
+    )
+    assert xml != SELECTED_NAV_XML
+    observation = parse_observation(xml, "emulator-5554")
+    selected = next(n for n in observation.nodes if n.selected)
+
+    assert not any(a.node_id == selected.id for a in observation.actions)

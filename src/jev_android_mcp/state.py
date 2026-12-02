@@ -158,6 +158,24 @@ def _pinned_node(index: int, package: str, bounds: Bounds) -> UiNode:
     )
 
 
+def _is_selected_target(node: UiNode) -> bool:
+    """Return whether a selected, focusable container is a tap target.
+
+    Compose reports a selected navigation item as selected and focusable but not
+    clickable, yet tapping it reselects the tab.
+    """
+
+    return node.selected and node.focusable and not node.clickable
+
+
+def _has_semantic_label(node: UiNode, descendant_labels: dict[str, list[str]]) -> bool:
+    return bool(
+        node.content_description.strip()
+        or node.text.strip()
+        or descendant_labels.get(node.path)
+    )
+
+
 def _actions(nodes: list[UiNode], observation_id: str) -> list[Action]:
     actions: list[Action] = []
     descendant_labels: dict[str, list[str]] = {}
@@ -167,7 +185,13 @@ def _actions(nodes: list[UiNode], observation_id: str) -> list[Action]:
         for node in nodes
         if node.enabled
         and node.has_area
-        and (node.clickable or node.long_clickable or node.editable or node.scrollable)
+        and (
+            node.clickable
+            or node.long_clickable
+            or node.editable
+            or node.scrollable
+            or _is_selected_target(node)
+        )
     }
     for candidate in nodes:
         label = candidate.content_description.strip() or candidate.text.strip()
@@ -186,7 +210,9 @@ def _actions(nodes: list[UiNode], observation_id: str) -> list[Action]:
         label = _action_label(node, descendant_labels)
         if not label or not node.enabled or not node.has_area:
             continue
-        if node.clickable:
+        if node.clickable or (
+            _is_selected_target(node) and _has_semantic_label(node, descendant_labels)
+        ):
             actions.append(
                 Action(
                     id=f"{observation_id}:tap:{node.id}",
