@@ -419,3 +419,38 @@ def test_run_jev_passes_shared_http_client_to_text_helper_and_records_fallback_t
     assert received == [client]
     assert result["trace"][0]["timings_ms"]["capture_ms"] == 7
     assert result["trace"][0]["timings_ms"]["parse_ms"] == 2
+
+
+def test_run_jev_blocks_a_third_tap_on_the_same_unchanged_target(monkeypatch) -> None:
+    first = _state(XML)
+    tap = next(a for a in first["actions"] if a["operation"] == "TAP")
+    taps: list[str] = []
+    # The page fingerprint changes every step, as a toggling row would.
+    states = iter(
+        _state(XML.replace('bounds="[10,10][300,100]"', f'bounds="[10,10][300,{101 + i}]"'))
+        for i in range(10)
+    )
+    monkeypatch.setattr(
+        agent,
+        "choose",
+        lambda observation, *args, **kwargs: {
+            "action_id": next(
+                a.id
+                for a in observation.actions
+                if a.operation == "TAP" and a.label == tap["label"]
+            ),
+            "operation": "TAP",
+            "latency_ms": 1,
+            "confidence": 1.0,
+        },
+    )
+
+    def act(**kwargs):
+        taps.append(kwargs["action_id"])
+        return {"next_observation": next(states)}
+
+    result = agent.run_jev("Turn on the switch", lambda **kwargs: first, act)
+
+    assert result["status"] == "blocked"
+    assert "third consecutive tap" in result["reason"]
+    assert len(taps) == 2

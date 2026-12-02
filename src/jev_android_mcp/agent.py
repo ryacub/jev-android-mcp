@@ -100,6 +100,7 @@ def run_jev(
     history: list[dict[str, Any]] = []
     trace: list[dict[str, Any]] = []
     rejected_done_count = 0
+    tap_targets: list[tuple[str, str] | None] = []
     for step in range(1, max_steps + 1):
         timings: dict[str, int] = {}
         parse_started = time.perf_counter()
@@ -181,6 +182,30 @@ def run_jev(
             }
 
         selected = next(action for action in observation.actions if action.id == action_id)
+        target_node = next(
+            (item for item in observation.nodes if item.id == selected.node_id), None
+        )
+        tap_target = (
+            (target_node.path, selected.label)
+            if operation == "TAP" and target_node is not None
+            else None
+        )
+        if tap_target is not None and tap_targets[-2:] == [tap_target, tap_target]:
+            reason = (
+                f"Refused a third consecutive tap on '{selected.label}' with an unchanged "
+                "label; a toggle may flip back and forth and its state is not visible"
+            )
+            trace.append({**trace_item, "status": "blocked", "reason": reason})
+            return {
+                "setup_timings_ms": dict(setup_timings),
+                "status": "blocked",
+                "reason": reason,
+                "steps": step - 1,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000),
+                "trace": trace,
+                "final_observation": state,
+            }
+        tap_targets.append(tap_target)
         text = None
         if operation == "TYPE_TEXT":
             node = next((item for item in observation.nodes if item.id == selected.node_id), None)
