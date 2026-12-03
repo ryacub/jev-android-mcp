@@ -4,9 +4,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from jev_android_mcp import server
 from jev_android_mcp.adb import AdbClient, Device
 
-PACKAGE = "xyz.rayniyomi.dev"
-BASE = "/data/app/~~alpha==/xyz.rayniyomi.dev-beta==/base.apk"
-SPLIT = "/data/app/~~alpha==/xyz.rayniyomi.dev-beta==/split_config.arm64_v8a.apk"
+PACKAGE = "com.example.app"
+BASE = "/data/app/~~alpha==/com.example.app-beta==/base.apk"
+SPLIT = "/data/app/~~alpha==/com.example.app-beta==/split_config.arm64_v8a.apk"
 
 
 @pytest.fixture
