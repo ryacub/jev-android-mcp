@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 import subprocess
@@ -12,8 +13,11 @@ from dataclasses import dataclass
 from threading import Lock, RLock
 from typing import Literal
 
+from . import u2capture
 from .models import Bounds
 from .state import merge_windows
+
+log = logging.getLogger(__name__)
 
 LONG_PRESS_MS = 800
 
@@ -220,6 +224,14 @@ class AdbClient:
             return seconds
 
         with self.locked():
+            if self.serial and u2capture.enabled(self.serial):
+                try:
+                    return u2capture.capture(self.serial, exclude)
+                except RuntimeError as exc:
+                    log.warning("%s; falling back to the stock uiautomator dump", exc)
+            if self.serial:
+                # The stock dump needs the device's only UiAutomation connection.
+                u2capture.release(self.serial)
             # /dev/tty keeps the capture in stdout and avoids stale files plus three
             # additional shell round trips. It also makes the benchmark measure
             # observation latency rather than emulator storage housekeeping.

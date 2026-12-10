@@ -8,6 +8,7 @@ dependencies = [
     "httpx[http2]>=0.28,<1",
     "mcp[cli]>=2,<3",
     "pydantic>=2,<3",
+    "uiautomator2>=3.10.2",
 ]
 
 [dependency-groups]

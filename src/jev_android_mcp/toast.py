@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 
+from . import u2capture
 from .adb import AdbClient, AdbError
 
 _AUTOMATION = "Ui Automation["
@@ -65,6 +66,8 @@ def capture_toast(
 ) -> dict[str, str]:
     """Arm, run one action, and report the first matching toast event."""
     with client.locked():
+        if client.serial:
+            u2capture.release(client.serial)
         if _automation_active(client):
             raise AdbError("An accessibility automation session is already active on this device")
         with client.start_accessibility_events() as process:

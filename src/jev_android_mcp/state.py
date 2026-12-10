@@ -460,6 +460,45 @@ def merge_windows(xml: str, exclude: Bounds | None = None) -> str | None:
     return ET.tostring(hierarchy, encoding="unicode")
 
 
+def merge_u2_windows(everything: str, active: str, exclude: Bounds | None = None) -> str | None:
+    """Build the `merge_windows` result from two uiautomator2 dumps.
+
+    uiautomator2 dumps every window root under one `<hierarchy>` but reports no
+    active flag, layer, or type. A second dump of the active window alone names the
+    active root. Every other root of the same app is a popup, and a root covering
+    `exclude`, the picture-in-picture task, is left out. Return None when there is no
+    active window.
+    """
+
+    try:
+        all_root = ET.fromstring(everything.encode())
+        active_root = ET.fromstring(active.encode())
+    except ET.ParseError:
+        return None
+    active_nodes = list(active_root)
+    if not active_nodes:
+        return None
+    key = (active_nodes[0].attrib.get("package", ""), active_nodes[0].attrib.get("bounds"))
+    others = list(all_root)
+    skipped = False
+    popups = []
+    for root in others:
+        if not skipped and (root.attrib.get("package", ""), root.attrib.get("bounds")) == key:
+            skipped = True
+            continue
+        if root.attrib.get("package", "") != key[0]:
+            continue
+        if exclude and _covers(_bounds(root.attrib.get("bounds")), exclude):
+            continue
+        popups.append(root)
+    active_root.extend(reversed(popups))
+    for node in active_root.iter("node"):
+        # uiautomator2 reports a range widget's value as its text; the stock dump has none.
+        if node.attrib.get("class", "").endswith(("ProgressBar", "SeekBar")):
+            node.set("text", "")
+    return ET.tostring(active_root, encoding="unicode")
+
+
 def parse_observation(
     xml: str,
     serial: str,

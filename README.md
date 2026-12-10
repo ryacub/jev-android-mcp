@@ -75,6 +75,17 @@ extra children of the root, so existing node paths do not change. A
 picture-in-picture window is left out, because it already shows as its own node.
 If the device does not support `--windows`, the server falls back to a plain dump.
 
+By default the hierarchy comes from a persistent uiautomator2 server instead
+(`uiautomator2` Python package). The first capture on a device pushes and starts
+the server, which takes about two seconds. Later captures take about 0.1 to 0.2
+seconds, against about 3 seconds for the stock dump. uiautomator2 reports every
+window root but no active flag, so Jev takes a second dump of the active window
+alone and treats the other roots of the same app as popups. If uiautomator2 fails,
+Jev logs a warning, uses the stock dump, and does not retry for 60 seconds. Set
+`JEV_CAPTURE_BACKEND=stock` to always use the stock dump. Toast capture stops the
+server first, because the device allows one UiAutomation connection. The next
+capture restarts it.
+
 Use `PRESS_ENTER` after `TYPE_TEXT` when the focused field submits
 through the keyboard action. A picture-in-picture window of a configured app
 appears as a node with tap, `EXPAND_PIP`, and `DISMISS_PIP` actions. PiP
