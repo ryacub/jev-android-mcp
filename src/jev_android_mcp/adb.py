@@ -381,6 +381,26 @@ class AdbClient:
             self.shell("settings", "put", "system", "accelerometer_rotation", "0")
             return self.shell("settings", "put", "system", "user_rotation", user_rotation)
 
+    def screenshot_png(self) -> bytes:
+        """Return the screen as PNG bytes. The caller keeps them off the model."""
+
+        with self.locked():
+            try:
+                completed = subprocess.run(
+                    self._command(("exec-out", "screencap", "-p")),
+                    capture_output=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise AdbError("adb was not found on PATH") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise AdbError("adb screencap timed out") from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.decode(errors="replace").strip()
+            raise AdbError(f"adb screencap failed: {detail}")
+        return bytes(completed.stdout)
+
     def device_time(self) -> str:
         """Return the device clock as epoch seconds, the marker for `crash_log`."""
 

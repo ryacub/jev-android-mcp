@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from jev_android_mcp import crash as crash_module
+from jev_android_mcp import screenshot as screenshot_module
 from jev_android_mcp import steps as steps_module
 from jev_android_mcp.adb import AdbClient, AdbError
 from jev_android_mcp.agent import completion_oracle_for_goal, run_jev
@@ -412,6 +413,7 @@ class _Session:
         self._pinned: Any = None
         self._pinned_known = False
         self.probe: str | None = None
+        self.note: dict[str, Any] | None = None
 
     def invalidate_pinned(self) -> None:
         self._pinned_known = False
@@ -855,6 +857,53 @@ def android_open_uri(
     }
 
 
+def _poll(
+    session: _Session,
+    observation: Observation,
+    wait: float,
+    attempt: Callable[[Observation], Any],
+) -> tuple[Observation, Any]:
+    """Run `attempt` on the observation; while it reports a missing target, recapture.
+
+    Only a StepError with `missing` set is retried, up to `wait` seconds. Any other
+    failure, such as an ambiguous match, ends the step at once.
+    """
+
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            return observation, attempt(observation)
+        except steps_module.StepError as error:
+            if not error.missing or time.monotonic() >= deadline:
+                raise
+        time.sleep(steps_module.SETTLE_POLL_SECONDS)
+        observation = session.capture_checked()
+        session.probe = None
+
+
+def _wait_of(step: steps_module.Step) -> float:
+    return steps_module.DEFAULT_WAIT_SECONDS if step.wait is None else step.wait
+
+
+def _expect(
+    session: _Session, step: steps_module.Step, observation: Observation
+) -> Observation:
+    sel = step.sel
+    want = step.kind == "expect"
+
+    def attempt(current: Observation) -> None:
+        if steps_module.present(current, sel) == want:
+            return
+        verb = "is not on screen" if want else "is still on screen"
+        raise steps_module.StepError(
+            f"{sel.describe()} {verb} ({sel.match} match)",
+            steps_module.hint(current, sel),
+            missing=True,
+        )
+
+    return _poll(session, observation, step.wait or 0.0, attempt)[0]
+
+
 def _do_step(
     session: _Session, step: steps_module.Step, observation: Observation
 ) -> tuple[Observation, str | None]:
@@ -866,22 +915,20 @@ def _do_step(
 
     client = session.client
     kind = step.kind
+    sel = step.sel
     if kind in {"expect", "expect_absent"}:
-        present = steps_module.is_visible(observation, step.value, step.match)
-        if present == (kind == "expect"):
-            return observation, None
-        verb = "is not on screen" if kind == "expect" else "is still on screen"
-        raise steps_module.StepError(
-            f'"{step.value}" {verb} ({step.match} match)',
-            steps_module.visible_labels(observation)[:40],
-        )
+        return _expect(session, step, observation), None
+    if kind == "screenshot":
+        data = client.screenshot_png()
+        session.note = screenshot_module.write_png(step.value, data)
+        return observation, None
     if kind == "wait_for":
         session.probe = None
         deadline = time.monotonic() + step.timeout
         while True:
             try:
                 observation = session.capture_checked()
-                if steps_module.is_visible(observation, step.value, step.match):
+                if steps_module.present(observation, sel):
                     return observation, None
             except BoundaryError:
                 raise
@@ -890,26 +937,32 @@ def _do_step(
                     raise
             if time.monotonic() >= deadline:
                 raise steps_module.StepError(
-                    f'"{step.value}" did not appear ({step.match} match) within {step.timeout:g} s',
-                    steps_module.visible_labels(observation)[:40],
+                    f"{sel.describe()} did not appear ({step.match} match) "
+                    f"within {step.timeout:g} s",
+                    steps_module.hint(observation, sel),
                 )
             time.sleep(steps_module.SETTLE_POLL_SECONDS)
 
     if kind == "scroll_until":
         return _scroll_until(session, step, observation)
+    if kind in {"tap", "type"}:
+        operation = "TYPE_TEXT" if kind == "type" else "LONG_PRESS" if step.long else "TAP"
+        observation, (action, node) = _poll(
+            session,
+            observation,
+            _wait_of(step),
+            lambda current: steps_module.resolve_target(current, sel, operation, step.index),
+        )
+        session.begin()
+        if kind == "tap":
+            _perform(client, observation, action, node)
+        else:
+            _perform(client, observation, action, node, text=step.value)
+            if step.submit:
+                client.press_enter()
+        return session.settle(observation, step.settle)
     session.begin()
-    if kind == "tap":
-        operation = "LONG_PRESS" if step.long else "TAP"
-        action, node = steps_module.resolve(
-            observation, step.value, operation, step.index, step.match
-        )
-        _perform(client, observation, action, node)
-    elif kind == "type":
-        action, node = steps_module.resolve(
-            observation, step.into or "", "TYPE_TEXT", match=step.match
-        )
-        _perform(client, observation, action, node, text=step.value)
-    elif kind == "back":
+    if kind == "back":
         _perform(client, observation, _required_action(observation, "BACK"), None)
         session.invalidate_pinned()
     elif kind == "key":
@@ -936,36 +989,43 @@ def _scroll_until(
     session: _Session, step: steps_module.Step, observation: Observation
 ) -> tuple[Observation, str | None]:
     client = session.client
+    sel = step.sel
     moved: str | None = None
-    if steps_module.is_visible(observation, step.value, step.match):
+
+    def give_up(current: Observation, reason: str) -> tuple[Observation, str | None]:
+        """Wait out `wait` for the target before failing the step."""
+
+        def attempt(latest: Observation) -> None:
+            if not steps_module.present(latest, sel):
+                raise steps_module.StepError(
+                    f"{sel.describe()} ({sel.match} match) {reason}",
+                    steps_module.hint(latest, sel),
+                    missing=True,
+                )
+
+        waited, _ = _poll(session, current, _wait_of(step), attempt)
+        return waited, moved
+
+    if steps_module.present(observation, sel):
         return observation, None
     for swipes in range(step.max_swipes + 1):
-        if steps_module.is_visible(observation, step.value, step.match):
+        if steps_module.present(observation, sel):
             return observation, moved
         if swipes == step.max_swipes:
             break
         action = steps_module.first_action(observation, "SCROLL")
         node = next((n for n in observation.nodes if action and n.id == action.node_id), None)
         if action is None or node is None:
-            raise steps_module.StepError(
-                f'"{step.value}" ({step.match} match) is not on screen '
-                "and nothing on screen scrolls",
-                steps_module.visible_labels(observation)[:40],
-            )
+            return give_up(observation, "is not on screen and nothing on screen scrolls")
         _perform(client, observation, action, node, scroll_direction=step.direction)
         after = session.after_swipe()
         moved = "changed" if after.fingerprint != observation.fingerprint else "unchanged"
         if after.fingerprint == observation.fingerprint:
-            raise steps_module.StepError(
-                f'"{step.value}" ({step.match} match) not found: the list stopped moving '
-                f"after {swipes + 1} swipes",
-                steps_module.visible_labels(after)[:40],
+            return give_up(
+                after, f"not found: the list stopped moving after {swipes + 1} swipes"
             )
         observation = after
-    raise steps_module.StepError(
-        f'"{step.value}" ({step.match} match) not found after {step.max_swipes} swipes',
-        steps_module.visible_labels(observation)[:40],
-    )
+    return give_up(observation, f"not found after {step.max_swipes} swipes")
 
 
 ANIMATION_SETTINGS = (
@@ -1043,6 +1103,8 @@ def _run_parsed(
             entry["status"] = "ok"
             if ui is not None:
                 entry["ui"] = ui
+            if session.note is not None:
+                entry["screenshot"], session.note = session.note, None
         except steps_module.StepError as failure:
             entry["status"] = "failed"
             failures.append({"i": i, "reason": failure.reason, "candidates": failure.candidates})
@@ -1087,6 +1149,22 @@ def _run_parsed(
 
 @mcp.tool(annotations=MUTATING)
 @_report_failures
+def android_screenshot(path: str, serial: str | None = None) -> dict[str, Any]:
+    """Save a PNG of the screen to a host path, for evidence. Returns no image data.
+
+    The path must be absolute, end in .png, and sit under /tmp or the directory in
+    JEV_SCREENSHOT_DIR. Only the path, size, and sha256 come back. The foreground
+    app must be a configured one.
+    """
+
+    screenshot_module.check_path(path)
+    client = _client(serial)
+    _Session(client).capture_checked()
+    return screenshot_module.write_png(path, client.screenshot_png())
+
+
+@mcp.tool(annotations=MUTATING)
+@_report_failures
 def android_steps(
     steps: list[dict[str, Any]],
     serial: str | None = None,
@@ -1107,7 +1185,18 @@ def android_steps(
     tap, type (matches "into"), expect, expect_absent, wait_for and scroll_until take
     "match": "exact" (default), "prefix" (starts with, case-sensitive) or "regex"
     (re.fullmatch), for labels with live counts such as "Manga (13)";
-    {"wait_for": "Label", "timeout": 5}; {"open_uri": "scheme://host/path"}.
+    {"wait_for": "Label", "timeout": 5}; {"open_uri": "scheme://host/path"};
+    {"screenshot": "/tmp/name.png"} (writes the file, returns path, size, sha256);
+    {"type": "text", "into": "Field", "submit": true} presses Enter after typing.
+
+    Selectors on tap, type (the "into" target), expect, expect_absent, wait_for and
+    scroll_until: "id" (resource id, or the part after ":id/"), "class" (full or
+    simple class name), and the booleans "checked", "enabled", "selected",
+    "focused", "clickable". A step may use "id" or "class" with no label. With a
+    label and a state, the target is a node in the label's row, so
+    {"expect": "Incognito mode", "checked": false} reads that row's switch.
+    tap, type and scroll_until wait up to "wait" seconds (default 2, 0 turns it off)
+    for the target to appear; expect only waits when given "wait".
 
     Labels match the full text or content description in the chosen match mode,
     never a substring unless the mode is prefix or regex. No match,

@@ -1,9 +1,11 @@
+import hashlib
 import json
 from dataclasses import dataclass, field
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
-from jev_android_mcp import crash, server, steps
+from jev_android_mcp import crash, screenshot, server, steps
 from jev_android_mcp.adb import AdbError
 from jev_android_mcp.models import Observation
 from jev_android_mcp.state import parse_observation
@@ -181,6 +183,7 @@ def device(monkeypatch):
     monkeypatch.setenv("ANDROID_APP_PACKAGE", PACKAGE)
     monkeypatch.setattr(steps, "SETTLE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(steps, "SETTLE_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(steps, "DEFAULT_WAIT_SECONDS", 0.02)
     server._OBSERVATIONS.clear()
     client = ScriptedClient(SCREENS, "home")
     monkeypatch.setattr(server, "_client", lambda serial: client)
@@ -864,3 +867,282 @@ def test_android_act_reports_a_crash(device) -> None:
     observation = server._OBSERVATIONS["emulator-5554"]
     ok = server.android_act(observation.observation_id, observation.actions[0].id, wait_seconds=0)
     assert ok["status"] == "completed" and ok["crashes"] == []
+
+
+def _toggle_xml(incognito: bool, downloaded: bool) -> str:
+    def row(top: int, title: str, rid: str, checked: bool) -> str:
+        return (
+            f'<node class="android.view.View" package="{PACKAGE}" clickable="true" enabled="true"'
+            f' bounds="[0,{top}][1000,{top + 190}]">'
+            f'<node text="{title}" class="android.widget.TextView" package="{PACKAGE}"'
+            f' enabled="true" bounds="[0,{top}][700,{top + 190}]" />'
+            f'<node class="android.widget.Switch" package="{PACKAGE}" resource-id="{rid}"'
+            f' checkable="true" checked="{str(checked).lower()}" clickable="true" enabled="true"'
+            f' bounds="[700,{top}][1000,{top + 190}]" />'
+            "</node>"
+        )
+
+    return (
+        f'<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="{PACKAGE}"'
+        ' enabled="true" bounds="[0,0][1000,2000]">'
+        + row(100, "Incognito mode", "app:id/incognito_switch", incognito)
+        + row(400, "Downloaded only", "app:id/downloaded_switch", downloaded)
+        + f'<node text="Edit" class="android.widget.EditText" package="{PACKAGE}"'
+        ' clickable="true" enabled="false" focused="true" bounds="[0,700][1000,800]" />'
+        "</node></hierarchy>"
+    )
+
+
+def _toggles(incognito: bool = False, downloaded: bool = True) -> Observation:
+    return parse_observation(_toggle_xml(incognito, downloaded), "emulator-5554")
+
+
+def test_state_selector_reads_the_switch_in_the_labels_row() -> None:
+    sel = steps.Sel("Incognito mode", flags=(("checked", False),))
+    assert steps.present(_toggles(incognito=False), sel)
+    assert not steps.present(_toggles(incognito=True), sel)
+    other = steps.Sel("Downloaded only", flags=(("checked", True),))
+    assert steps.present(_toggles(), other)
+    assert not steps.present(_toggles(), steps.Sel("Downloaded only", flags=(("checked", False),)))
+
+
+def test_state_selector_taps_the_switch_not_the_row() -> None:
+    sel = steps.Sel("Incognito mode", flags=(("checked", False),))
+    _, node = steps.resolve_target(_toggles(), sel, "TAP")
+    assert node.class_name.endswith("Switch")
+
+
+def test_a_failed_state_selector_shows_the_actual_state() -> None:
+    sel = steps.Sel("Incognito mode", flags=(("checked", True),))
+    with pytest.raises(steps.StepError, match="checked=true") as info:
+        steps.resolve_target(_toggles(incognito=False), sel, "TAP")
+    assert info.value.missing
+    assert any("Switch" in c and "checked=false" in c for c in info.value.candidates)
+
+
+def test_id_matches_exact_or_after_the_id_prefix() -> None:
+    for wanted in ("incognito_switch", "app:id/incognito_switch"):
+        nodes = steps.find_nodes(_toggles(), steps.Sel(id=wanted))
+        assert [n.resource_id for n in nodes] == ["app:id/incognito_switch"]
+    assert steps.find_nodes(_toggles(), steps.Sel(id="switch")) == []
+
+
+def test_class_matches_full_or_simple_name_and_needs_an_index_when_ambiguous() -> None:
+    assert len(steps.find_nodes(_toggles(), steps.Sel(cls="Switch"))) == 2
+    assert len(steps.find_nodes(_toggles(), steps.Sel(cls="android.widget.Switch"))) == 2
+    with pytest.raises(steps.StepError, match="2 nodes match") as info:
+        steps.resolve_target(_toggles(), steps.Sel(cls="Switch"), "TAP")
+    assert info.value.candidates[0].startswith("index 0: Switch id=incognito_switch")
+    _, node = steps.resolve_target(_toggles(), steps.Sel(cls="Switch"), "TAP", index=1)
+    assert node.resource_id == "app:id/downloaded_switch"
+
+
+def test_other_state_flags_filter_nodes() -> None:
+    edit = steps.Sel(cls="EditText")
+    assert steps.present(_toggles(), steps.Sel(cls="EditText", flags=(("focused", True),)))
+    assert not steps.present(_toggles(), steps.Sel(cls="EditText", flags=(("enabled", True),)))
+    assert steps.present(_toggles(), steps.Sel(cls="EditText", flags=(("enabled", False),)))
+    assert steps.present(_toggles(), steps.Sel(id="incognito_switch", flags=(("clickable", True),)))
+    assert edit.plain is False
+
+
+def test_parse_selectors_and_waits() -> None:
+    parsed = steps.parse_steps(
+        [
+            {"tap": None, "id": "ok_button"},
+            {"expect": "Incognito mode", "checked": False, "wait": 1.5},
+            {"expect_absent": "", "class": "ProgressBar"},
+            {"type": "hi", "into": "", "id": "search_field", "submit": True},
+            {"scroll_until": "X", "enabled": True, "wait": 0},
+        ],
+        KEYS,
+    )
+    assert parsed[0].sel == steps.Sel(None, "exact", "ok_button", None, ())
+    assert parsed[1].sel.flags == (("checked", False),) and parsed[1].wait == 1.5
+    assert parsed[2].cls == "ProgressBar" and parsed[2].sel.label is None
+    assert parsed[3].submit and parsed[3].sel.id == "search_field"
+    assert parsed[4].wait == 0.0
+    for bad, message in [
+        ({"tap": ""}, "non-empty"),
+        ({"tap": "A", "checked": "yes"}, "checked must be"),
+        ({"tap": "A", "id": ""}, "id needs"),
+        ({"back": True, "id": "x"}, "does not take"),
+        ({"tap": "A", "wait": -1}, "wait must be"),
+        ({"wait_for": "A", "wait": 1}, "does not take"),
+        ({"type": "x", "into": "F", "submit": 1}, "submit"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            steps.parse_steps([bad], KEYS)
+
+
+def test_selectors_work_through_a_run(device) -> None:
+    device.screens = {**SCREENS, "toggles": []}
+    device.current = "home"
+    original = device.ui_hierarchy_xml
+    device.ui_hierarchy_xml = lambda timeout=30.0, exclude=None: _toggle_xml(False, True)
+    result = _run(
+        [
+            {"expect": "Incognito mode", "checked": False},
+            {"expect": "Downloaded only", "checked": True},
+            {"expect_absent": "Incognito mode", "checked": True},
+            {"expect": "", "id": "downloaded_switch"},
+        ]
+    )
+    assert result["status"] == "completed", result["failures"]
+    failed = _run([{"expect": "Incognito mode", "checked": True}])
+    assert "checked=true" in failed["failures"][0]["reason"]
+    assert any("checked=false" in c for c in failed["failures"][0]["candidates"])
+    tapped = _run([{"tap": "Incognito mode", "checked": False}])
+    assert tapped["status"] == "completed", tapped["failures"]
+    assert ("tap", (850, 195)) in device.calls
+    del original
+
+
+def _appearing(device, lag: int) -> None:
+    device.lag = lag
+    device._pending.append("more")
+
+
+def test_tap_waits_for_a_target_that_appears_late(device) -> None:
+    _appearing(device, 3)
+    result = _run([{"tap": "Settings", "wait": 5}])
+    assert result["status"] == "completed", result["failures"]
+    assert device.captures > 2
+
+
+def test_wait_zero_fails_at_once_and_default_wait_is_applied(device, monkeypatch) -> None:
+    _appearing(device, 3)
+    fast = _run([{"tap": "Settings", "wait": 0}])
+    assert fast["status"] == "failed"
+    assert device.captures == 1
+
+    monkeypatch.setattr(steps, "DEFAULT_WAIT_SECONDS", 5.0)
+    device.current = "home"
+    device.captures = 0
+    _appearing(device, 3)
+    late = _run([{"tap": "Settings"}])
+    assert late["status"] == "completed", late["failures"]
+
+
+def test_an_ambiguous_target_does_not_wait(device, monkeypatch) -> None:
+    monkeypatch.setattr(steps, "DEFAULT_WAIT_SECONDS", 30.0)
+    device.current = "more"
+    result = _run([{"tap": "Data"}])
+    assert "2 targets match" in result["failures"][0]["reason"]
+    assert device.captures == 1
+
+
+def test_type_waits_for_its_field(device) -> None:
+    device.current = "home"
+    device._pending.append("settings")
+    device.lag = 3
+    result = _run([{"type": "hi", "into": "Search", "wait": 5}])
+    assert result["status"] == "completed", result["failures"]
+    assert ("type_text", ("hi",)) in device.calls
+
+
+def test_expect_is_immediate_unless_wait_is_given(device) -> None:
+    _appearing(device, 3)
+    assert _run([{"expect": "Settings"}])["status"] == "failed"
+    device.current = "home"
+    _appearing(device, 3)
+    waited = _run([{"expect": "Settings", "wait": 5}])
+    assert waited["status"] == "completed", waited["failures"]
+    device.current = "more"
+    gone = _run([{"expect_absent": "Settings", "wait": 0.05}])
+    assert gone["status"] == "failed"
+
+
+def test_scroll_until_waits_before_it_gives_up(device) -> None:
+    device.current = "list3"
+    device.screens = {**SCREENS, "late": [Item("Row 1", 100, kind="scroll"), Item("Late", 400)]}
+    device._pending.append("late")
+    device.lag = 3
+    result = _run([{"scroll_until": "Late", "wait": 5}])
+    assert result["status"] == "completed", result["failures"]
+    device.current = "list3"
+    none = _run([{"scroll_until": "Never", "wait": 0}])
+    assert none["status"] == "failed"
+
+
+def test_submit_presses_enter_after_typing(device) -> None:
+    device.current = "settings"
+    result = _run([{"type": "Local", "into": "Search", "submit": True}])
+    assert result["status"] == "completed", result["failures"]
+    names = [c[0] for c in device.calls]
+    assert names == ["type_text", "press_enter"]
+    device.calls.clear()
+    _run([{"type": "Local", "into": "Search"}])
+    assert [c[0] for c in device.calls] == ["type_text"]
+
+
+PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    + b"\x00\x00\x00\rIHDR"
+    + (1080).to_bytes(4, "big")
+    + (2400).to_bytes(4, "big")
+)
+
+
+@pytest.fixture
+def shots(tmp_path, monkeypatch):
+    monkeypatch.setenv("JEV_SCREENSHOT_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_screenshot_paths_are_limited_to_tmp_and_the_configured_directory(shots, tmp_path) -> None:
+    assert screenshot.check_path("/tmp/jev-a.png").name == "jev-a.png"
+    assert screenshot.check_path(str(tmp_path / "a" / "b.png")).name == "b.png"
+    for bad in [
+        "/etc/passwd.png",
+        "/tmp/../etc/x.png",
+        "relative.png",
+        "/tmp/shot.txt",
+        "/var/tmp/x.png",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            screenshot.check_path(bad)
+    link = tmp_path / "link.png"
+    link.symlink_to("/etc/hosts")
+    with pytest.raises(ValueError, match="symbolic"):
+        screenshot.check_path(str(link))
+
+
+def test_screenshots_outside_tmp_are_rejected_without_the_env(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("JEV_SCREENSHOT_DIR", raising=False)
+    with pytest.raises(ValueError, match="under /tmp"):
+        screenshot.check_path(str(tmp_path / "a.png"))
+
+
+def test_write_png_returns_metadata_only_and_refuses_other_data(shots) -> None:
+    out = screenshot.write_png(str(shots / "s.png"), PNG)
+    assert out["bytes"] == len(PNG) and (out["width"], out["height"]) == (1080, 2400)
+    assert out["sha256"] == hashlib.sha256(PNG).hexdigest()
+    assert (shots / "s.png").read_bytes() == PNG
+    assert set(out) == {"path", "bytes", "width", "height", "sha256"}
+    with pytest.raises(ValueError, match="PNG"):
+        screenshot.write_png(str(shots / "t.png"), b"not an image at all, sorry")
+    assert not (shots / "t.png").exists()
+
+
+def test_android_screenshot_tool_and_step(device, shots) -> None:
+    device.screenshot_png = lambda: PNG
+    tool = server.android_screenshot(str(shots / "tool.png"))
+    assert tool["sha256"] == hashlib.sha256(PNG).hexdigest()
+    assert (shots / "tool.png").exists()
+    with pytest.raises(ToolError):
+        _call_screenshot("/etc/evil.png")
+    result = _run([{"screenshot": str(shots / "step.png")}, {"expect": "Welcome"}])
+    assert result["status"] == "completed", result["failures"]
+    assert result["steps"][0]["screenshot"]["bytes"] == len(PNG)
+    assert "ui" not in result["steps"][0]
+    with pytest.raises(ValueError, match="under /tmp"):
+        _run([{"screenshot": "/etc/evil.png"}])
+
+
+def _call_screenshot(path: str):
+    try:
+        return server.android_screenshot(path)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
