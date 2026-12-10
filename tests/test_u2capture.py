@@ -240,3 +240,71 @@ def test_toast_capture_stops_the_u2_server_before_arming(monkeypatch) -> None:
     assert SERIAL not in u2capture._DEVICES
     monkeypatch.setattr(u2capture, "_connect", lambda serial: device)
     assert u2capture.capture(SERIAL)
+
+
+class HierarchyEmptyError(Exception):
+    pass
+
+
+def _starting_app(monkeypatch, empty_dumps: int) -> tuple[FakeDevice, list[str]]:
+    monkeypatch.delenv(u2capture.BACKEND_ENV)
+    monkeypatch.setattr(u2capture, "EMPTY_POLL_SECONDS", 0.0)
+    device = FakeDevice(_hierarchy(APP), _hierarchy(APP))
+    real = device.dump_hierarchy
+    left = [empty_dumps]
+
+    def dump(root_in_active: bool = False) -> str:
+        if left[0] > 0:
+            left[0] -= 1
+            raise HierarchyEmptyError("dump hierarchy is empty")
+        return real(root_in_active)
+
+    monkeypatch.setattr(device, "dump_hierarchy", dump)
+    return device, _use_device(monkeypatch, device)
+
+
+def test_an_empty_hierarchy_while_the_app_starts_is_polled_not_failed(monkeypatch) -> None:
+    device, connects = _starting_app(monkeypatch, empty_dumps=5)
+
+    assert "Main" in u2capture.capture(SERIAL)
+
+    assert connects == [SERIAL]
+    assert not device.stopped
+    assert u2capture._DEVICES[SERIAL] is device
+    assert u2capture.enabled(SERIAL)
+
+
+def test_a_rootless_active_dump_is_polled_too(monkeypatch) -> None:
+    monkeypatch.delenv(u2capture.BACKEND_ENV)
+    monkeypatch.setattr(u2capture, "EMPTY_POLL_SECONDS", 0.0)
+    device = FakeDevice(_hierarchy(APP), _hierarchy())
+    connects = _use_device(monkeypatch, device)
+    real = device.dump_hierarchy
+
+    def dump(root_in_active: bool = False) -> str:
+        if device.dumps >= 6:
+            device.active = _hierarchy(APP)
+        return real(root_in_active)
+
+    monkeypatch.setattr(device, "dump_hierarchy", dump)
+    assert "Main" in u2capture.capture(SERIAL)
+    assert connects == [SERIAL]
+
+
+def test_an_hierarchy_that_stays_empty_fails_after_the_limit(monkeypatch) -> None:
+    _, connects = _starting_app(monkeypatch, empty_dumps=10**9)
+    monkeypatch.setattr(u2capture, "EMPTY_LIMIT_SECONDS", 0.05)
+
+    with pytest.raises(RuntimeError, match="empty"):
+        u2capture.capture(SERIAL)
+
+    assert connects == [SERIAL]
+    assert not u2capture.enabled(SERIAL)
+
+
+def test_the_idle_probe_polls_an_empty_hierarchy_too(monkeypatch) -> None:
+    device, _ = _starting_app(monkeypatch, empty_dumps=3)
+    device.jsonrpc = type("Rpc", (), {"waitForIdle": lambda self, ms: None})()
+
+    assert u2capture.idle_hash(SERIAL)
+    assert not device.stopped
