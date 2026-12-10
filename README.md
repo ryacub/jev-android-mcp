@@ -10,7 +10,7 @@ MCP tools; Jev chooses one operation and one observed target per loop step.
 - AVD: any online Android emulator
 - Transport: local stdio
 - Observation: UIAutomator/accessibility hierarchy only
-- Screenshots: disabled by default and not sent to either model
+- Screenshots: never sent to a model; `android_screenshot` saves one to a host path as evidence
 
 ## Development
 
@@ -126,6 +126,22 @@ clickable row taps that row. There is no substring match. If no target matches,
 or several do and no `index` is set, the step fails and lists the labels to
 choose from. With `stop_on_failure` (the default) the later steps are `skipped`.
 A foreground app outside `ANDROID_APP_PACKAGE` always stops the run.
+
+Targets can also be chosen by `id` (resource id, or the part after `:id/`), by
+`class` (full or simple name), and by the state flags `checked`, `enabled`,
+`selected`, `focused`, `clickable`. A step may use `id` or `class` with no label.
+With a label and a state, the target is a node in that label's row (its nearest
+clickable or checkable ancestor and everything under it), so
+`{"expect": "Incognito mode", "checked": false}` reads that row's switch. The
+state is only as good as what the app exposes: a Compose switch without toggle
+semantics reports no `checked` state. `tap`, `type`, and `scroll_until` wait up to
+`wait` seconds (default 2, 0 turns it off) for a missing target before they fail;
+`expect` waits only when given `wait`. `{"type": "...", "into": "...", "submit":
+true}` presses Enter after typing.
+
+`{"screenshot": "/tmp/name.png"}` and the `android_screenshot` tool write a PNG
+to the host and return only the path, size, and sha256, never image data. The
+path must end in `.png` and sit under `/tmp` or `JEV_SCREENSHOT_DIR`.
 
 After each input, Jev waits on the device until the UI is idle, then hashes the
 active window alone and repeats until that hash differs from before and repeats
