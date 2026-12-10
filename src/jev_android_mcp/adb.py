@@ -209,6 +209,17 @@ class AdbClient:
 
         return self.shell("dumpsys", "activity", "activities")
 
+    def ui_probe(self) -> str | None:
+        """Return a hash of the active window after the UI idles, or None without uiautomator2."""
+
+        if not (self.serial and u2capture.enabled(self.serial)):
+            return None
+        with self.locked():
+            try:
+                return u2capture.idle_hash(self.serial)
+            except RuntimeError as exc:
+                raise AdbError(str(exc)) from exc
+
     def ui_hierarchy_xml(self, timeout: float = 30.0, exclude: Bounds | None = None) -> str:
         """Capture the active window's hierarchy plus same-app popups above it.
 

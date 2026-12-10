@@ -351,10 +351,86 @@ def _next_observation(client: AdbClient) -> dict[str, Any] | None:
     }
 
 
-def _capture_observation(client: AdbClient) -> Observation:
-    pinned = _allowed_pinned_window(client)
-    xml = client.ui_hierarchy_xml(exclude=pinned[1] if pinned else None)
-    return parse_observation(xml, client.serial or "unknown", pinned=pinned)
+class _Session:
+    """One run's capture state: the pinned-window check and the last idle probe.
+
+    The pinned-window dumpsys costs about 75 ms, so a run checks it once and again
+    only after a step that can change it. The probe hash lets a settle compare
+    screens with one active-window dump instead of a full capture.
+    """
+
+    def __init__(self, client: AdbClient) -> None:
+        self.client = client
+        self._pinned: Any = None
+        self._pinned_known = False
+        self.probe: str | None = None
+
+    def invalidate_pinned(self) -> None:
+        self._pinned_known = False
+
+    def capture(self) -> Observation:
+        if not self._pinned_known:
+            self._pinned = _allowed_pinned_window(self.client)
+            self._pinned_known = True
+        pinned = self._pinned
+        xml = self.client.ui_hierarchy_xml(exclude=pinned[1] if pinned else None)
+        return parse_observation(xml, self.client.serial or "unknown", pinned=pinned)
+
+    def capture_checked(self) -> Observation:
+        observation = self.capture()
+        _accept(observation)
+        return observation
+
+    def begin(self) -> None:
+        """Take the pre-action probe unless the last settle left a current one."""
+
+        if self.probe is None:
+            try:
+                self.probe = self.client.ui_probe()
+            except AdbError:
+                self.probe = None
+
+    def after_swipe(self) -> Observation:
+        """Wait for the fling to end, then take one full capture.
+
+        A scroll needs no change check: the caller compares the two captures.
+        """
+
+        try:
+            idle = self.client.ui_probe()
+        except AdbError:
+            idle = None
+        if idle is None:
+            time.sleep(0.3)
+        self.probe = None
+        return self.capture_checked()
+
+    def settle(
+        self, before: Observation, timeout: float | None = None
+    ) -> tuple[Observation, str]:
+        """Wait for the screen to change and hold still, then return one full capture."""
+
+        timeout = steps_module.SETTLE_TIMEOUT_SECONDS if timeout is None else timeout
+
+        if self.probe is not None:
+            try:
+                probe, status = steps_module.settle_fast(
+                    lambda: self.client.ui_probe() or "",
+                    self.probe,
+                    timeout=timeout,
+                )
+            except AdbError:
+                self.probe = None
+            else:
+                self.probe = probe
+                return self.capture_checked(), status
+        return steps_module.settle(
+            self.capture,
+            _accept,
+            before.fingerprint,
+            timeout=timeout,
+            poll=steps_module.SETTLE_POLL_SECONDS,
+        )
 
 
 def _accept(observation: Observation) -> None:
@@ -362,19 +438,9 @@ def _accept(observation: Observation) -> None:
     _remember(observation)
 
 
-def _settle_observation(client: AdbClient, before: str) -> tuple[Observation, str]:
-    return steps_module.settle(
-        lambda: _capture_observation(client),
-        _accept,
-        before,
-        timeout=steps_module.SETTLE_TIMEOUT_SECONDS,
-        poll=steps_module.SETTLE_POLL_SECONDS,
-    )
-
-
-def _settled_payload(client: AdbClient, before: str) -> dict[str, Any] | None:
+def _settled_payload(session: _Session, before: Observation) -> dict[str, Any] | None:
     try:
-        observation, _ = _settle_observation(client, before)
+        observation, _ = session.settle(before)
     except AdbError as exc:
         LOGGER.warning("Unable to capture post-action observation: %s", exc)
         return None
@@ -557,6 +623,9 @@ def _act(
         if action.operation not in {"TAP", "LONG_PRESS"}:
             raise ValueError("Toast capture is available for app taps and long presses only")
 
+    session = _Session(client)
+    if auto:
+        session.begin()
     action_started = time.perf_counter()
     toast = _perform(
         client,
@@ -581,7 +650,7 @@ def _act(
     if action.operation in {"DONE", "BLOCKED"}:
         next_state = None
     elif auto:
-        next_state = _settled_payload(client, cached.fingerprint)
+        next_state = _settled_payload(session, cached)
     else:
         next_state = _next_observation(client)
     observation_timings = next_state.pop("_timings_ms", {}) if next_state else {}
@@ -730,7 +799,7 @@ def android_open_uri(
 
 
 def _do_step(
-    client: AdbClient, step: steps_module.Step, observation: Observation
+    session: _Session, step: steps_module.Step, observation: Observation
 ) -> tuple[Observation, str | None]:
     """Run one step against the current observation.
 
@@ -738,6 +807,7 @@ def _do_step(
     the screen "changed", stayed "unchanged", or kept moving ("unstable").
     """
 
+    client = session.client
     kind = step.kind
     if kind in {"expect", "expect_absent"}:
         present = steps_module.is_visible(observation, step.value)
@@ -748,11 +818,11 @@ def _do_step(
             f'"{step.value}" {verb}', steps_module.visible_labels(observation)[:40]
         )
     if kind == "wait_for":
+        session.probe = None
         deadline = time.monotonic() + step.timeout
         while True:
             try:
-                observation = _capture_observation(client)
-                _accept(observation)
+                observation = session.capture_checked()
                 if steps_module.is_visible(observation, step.value):
                     return observation, None
             except BoundaryError:
@@ -767,7 +837,9 @@ def _do_step(
                 )
             time.sleep(steps_module.SETTLE_POLL_SECONDS)
 
-    before = observation.fingerprint
+    if kind == "scroll_until":
+        return _scroll_until(session, step, observation)
+    session.begin()
     if kind == "tap":
         operation = "LONG_PRESS" if step.long else "TAP"
         action, node = steps_module.resolve(observation, step.value, operation, step.index)
@@ -777,6 +849,7 @@ def _do_step(
         _perform(client, observation, action, node, text=step.value)
     elif kind == "back":
         _perform(client, observation, _required_action(observation, "BACK"), None)
+        session.invalidate_pinned()
     elif kind == "key":
         if step.value == "ENTER":
             _perform(client, observation, _required_action(observation, "PRESS_ENTER"), None)
@@ -784,11 +857,10 @@ def _do_step(
             client.press_keys(f"KEYCODE_{step.value}", 1)
     elif kind == "open_uri":
         _start_uri(client, step.value, _configured_package())
-    elif kind == "scroll_until":
-        return _scroll_until(client, step, observation)
+        session.invalidate_pinned()
     else:
         raise ValueError(f"Unsupported step: {kind}")
-    return _settle_observation(client, before)
+    return session.settle(observation, step.settle)
 
 
 def _required_action(observation: Observation, operation: str) -> Action:
@@ -799,13 +871,16 @@ def _required_action(observation: Observation, operation: str) -> Action:
 
 
 def _scroll_until(
-    client: AdbClient, step: steps_module.Step, observation: Observation
+    session: _Session, step: steps_module.Step, observation: Observation
 ) -> tuple[Observation, str | None]:
+    client = session.client
     moved: str | None = None
-    for swipes in range(steps_module.MAX_SCROLL_SWIPES + 1):
+    if steps_module.is_visible(observation, step.value):
+        return observation, None
+    for swipes in range(step.max_swipes + 1):
         if steps_module.is_visible(observation, step.value):
             return observation, moved
-        if swipes == steps_module.MAX_SCROLL_SWIPES:
+        if swipes == step.max_swipes:
             break
         action = steps_module.first_action(observation, "SCROLL")
         node = next((n for n in observation.nodes if action and n.id == action.node_id), None)
@@ -815,7 +890,8 @@ def _scroll_until(
                 steps_module.visible_labels(observation)[:40],
             )
         _perform(client, observation, action, node, scroll_direction=step.direction)
-        after, moved = _settle_observation(client, observation.fingerprint)
+        after = session.after_swipe()
+        moved = "changed" if after.fingerprint != observation.fingerprint else "unchanged"
         if after.fingerprint == observation.fingerprint:
             raise steps_module.StepError(
                 f'"{step.value}" not found: the list stopped moving after {swipes + 1} swipes',
@@ -823,9 +899,38 @@ def _scroll_until(
             )
         observation = after
     raise steps_module.StepError(
-        f'"{step.value}" not found after {steps_module.MAX_SCROLL_SWIPES} swipes',
+        f'"{step.value}" not found after {step.max_swipes} swipes',
         steps_module.visible_labels(observation)[:40],
     )
+
+
+ANIMATION_SETTINGS = (
+    "window_animation_scale",
+    "transition_animation_scale",
+    "animator_duration_scale",
+)
+
+
+def _animations_off(client: AdbClient) -> dict[str, str]:
+    """Set every animation scale to 0; return the previous values for restoring."""
+
+    previous = {
+        key: client.shell("settings", "get", "global", key).strip() for key in ANIMATION_SETTINGS
+    }
+    for key in ANIMATION_SETTINGS:
+        client.shell("settings", "put", "global", key, "0")
+    return previous
+
+
+def _restore_animations(client: AdbClient, previous: dict[str, str]) -> None:
+    for key, value in previous.items():
+        try:
+            if value in {"", "null"}:
+                client.shell("settings", "delete", "global", key)
+            else:
+                client.shell("settings", "put", "global", key, value)
+        except AdbError as exc:
+            LOGGER.warning("Could not restore %s=%s: %s", key, value, exc)
 
 
 def _run_steps(
@@ -833,12 +938,30 @@ def _run_steps(
     serial: str | None = None,
     detail: Detail = "compact",
     stop_on_failure: bool = True,
+    animations: Literal["off"] | None = None,
 ) -> dict[str, Any]:
     parsed = steps_module.parse_steps(steps, KEYS)
+    if animations not in {None, "off"}:
+        raise ValueError('animations must be "off" or omitted')
     client = _client(serial)
+    previous = _animations_off(client) if animations == "off" else None
+    try:
+        return _run_parsed(client, steps, parsed, detail, stop_on_failure)
+    finally:
+        if previous is not None:
+            _restore_animations(client, previous)
+
+
+def _run_parsed(
+    client: AdbClient,
+    steps: list[dict[str, Any]],
+    parsed: list[steps_module.Step],
+    detail: Detail,
+    stop_on_failure: bool,
+) -> dict[str, Any]:
     started = time.perf_counter()
-    observation = _capture_observation(client)
-    _accept(observation)
+    session = _Session(client)
+    observation = session.capture_checked()
     results: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     halted = False
@@ -850,7 +973,7 @@ def _run_steps(
         entry: dict[str, Any] = {"i": i, "step": raw}
         stop = False
         try:
-            observation, ui = _do_step(client, step, observation)
+            observation, ui = _do_step(session, step, observation)
             entry["status"] = "ok"
             if ui is not None:
                 entry["ui"] = ui
@@ -866,9 +989,9 @@ def _run_steps(
             entry["status"] = "failed"
             failures.append({"i": i, "reason": str(exc), "candidates": []})
             stop = stop_on_failure
+            session.probe = None
             try:
-                observation = _capture_observation(client)
-                _accept(observation)
+                observation = session.capture_checked()
             except AdbError:
                 stop = True
         entry["ms"] = round((time.perf_counter() - step_started) * 1000)
@@ -890,26 +1013,30 @@ def android_steps(
     serial: str | None = None,
     detail: Detail = "compact",
     stop_on_failure: bool = True,
+    animations: Literal["off"] | None = None,
 ) -> dict[str, Any]:
     """Run a known multi-step flow in one call. Each step finds its target by exact label.
 
     Steps (one kind per object):
     {"tap": "Label"} with optional "index" (0-based, in screen order) and "long": true;
     {"type": "text", "into": "Field label"};
-    {"scroll_until": "Label", "direction": "up"} (at most 10 swipes; "up" reveals below);
-    {"back": true}; {"key": "ENTER"} or any android_press_key key;
+    {"scroll_until": "Label", "direction": "up", "max_swipes": 10} ("up" reveals below;
+    it first scrolls in one server call, then swipes);
+    {"back": true}; {"key": "ENTER"} or any android_press_key key; every step that sends
+    input takes "settle": seconds (default 3) as its wait limit for a screen change;
     {"expect": "Label"} and {"expect_absent": "Label"} check the screen only;
     {"wait_for": "Label", "timeout": 5}; {"open_uri": "scheme://host/path"}.
 
     Labels match the full text or content description, never a substring. No match,
     or several matches without "index", fails the step and lists the candidates.
     After each input the call waits until the screen changes and holds still, 3 s at
-    most. A package outside ANDROID_APP_PACKAGE always stops the run. Returns the
-    per-step status and time, the failures, and the final observation, which
+    most. animations="off" sets the system animation scales to 0 for the call and
+    restores them afterwards. A package outside ANDROID_APP_PACKAGE always stops the
+    run. Returns the per-step status and time, the failures, and the final observation, which
     android_act accepts.
     """
 
-    return _run_steps(steps, serial, detail, stop_on_failure)
+    return _run_steps(steps, serial, detail, stop_on_failure, animations)
 
 
 @mcp.tool(annotations=READ_ONLY)

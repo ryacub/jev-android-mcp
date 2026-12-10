@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .adb import AdbError
@@ -12,6 +12,7 @@ from .models import Action, Observation, UiNode
 
 MAX_STEPS = 50
 MAX_SCROLL_SWIPES = 10
+MAX_SWIPES_LIMIT = 100
 MAX_CANDIDATES = 40
 DEFAULT_WAIT_FOR_SECONDS = 5.0
 MAX_WAIT_FOR_SECONDS = 60.0
@@ -21,15 +22,15 @@ SCROLL_DIRECTIONS = ("up", "down", "left", "right")
 
 # Primary key of a step, mapped to the extra keys that kind accepts.
 STEP_KINDS: dict[str, frozenset[str]] = {
-    "tap": frozenset({"index", "long"}),
-    "type": frozenset({"into"}),
-    "scroll_until": frozenset({"direction"}),
-    "back": frozenset(),
-    "key": frozenset(),
+    "tap": frozenset({"index", "long", "settle"}),
+    "type": frozenset({"into", "settle"}),
+    "scroll_until": frozenset({"direction", "max_swipes"}),
+    "back": frozenset({"settle"}),
+    "key": frozenset({"settle"}),
     "expect": frozenset(),
     "expect_absent": frozenset(),
     "wait_for": frozenset({"timeout"}),
-    "open_uri": frozenset(),
+    "open_uri": frozenset({"settle"}),
 }
 
 
@@ -50,7 +51,9 @@ class Step:
     long: bool = False
     into: str | None = None
     direction: str = "up"
+    max_swipes: int = MAX_SCROLL_SWIPES
     timeout: float = DEFAULT_WAIT_FOR_SECONDS
+    settle: float | None = None
 
 
 def parse_steps(raw: list[dict[str, Any]], keys: set[str]) -> list[Step]:
@@ -64,6 +67,16 @@ def parse_steps(raw: list[dict[str, Any]], keys: set[str]) -> list[Step]:
 
 
 def _parse_step(i: int, raw: Any, keys: set[str]) -> Step:
+    step = _parse_kind(i, raw, keys)
+    settle = raw.get("settle")
+    if settle is None:
+        return step
+    if isinstance(settle, bool) or not isinstance(settle, int | float) or not 0 < settle <= 10:
+        raise ValueError(f"step {i}: settle must be above 0 and at most 10 seconds")
+    return replace(step, settle=float(settle))
+
+
+def _parse_kind(i: int, raw: Any, keys: set[str]) -> Step:
     where = f"step {i}"
     if not isinstance(raw, dict):
         raise ValueError(f"{where} must be an object")
@@ -104,7 +117,14 @@ def _parse_step(i: int, raw: Any, keys: set[str]) -> Step:
         direction = raw.get("direction", "up")
         if direction not in SCROLL_DIRECTIONS:
             raise ValueError(f"{where}: direction must be one of {', '.join(SCROLL_DIRECTIONS)}")
-        return Step(kind, value, direction=direction)
+        swipes = raw.get("max_swipes", MAX_SCROLL_SWIPES)
+        if (
+            isinstance(swipes, bool)
+            or not isinstance(swipes, int)
+            or not 1 <= swipes <= MAX_SWIPES_LIMIT
+        ):
+            raise ValueError(f"{where}: max_swipes must be from 1 to {MAX_SWIPES_LIMIT}")
+        return Step(kind, value, direction=direction, max_swipes=swipes)
     if kind == "wait_for":
         timeout = raw.get("timeout", DEFAULT_WAIT_FOR_SECONDS)
         if (
@@ -268,3 +288,29 @@ def settle(
         assert error is not None
         raise error
     return observation, "unstable" if observation.fingerprint != before else "unchanged"
+
+
+def settle_fast(
+    probe: Callable[[], str],
+    before: str,
+    timeout: float = SETTLE_TIMEOUT_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, str]:
+    """Like settle, on cheap probes with no sleep; each probe itself waits for idle.
+
+    Returns the last probe and "changed", "unstable" or "unchanged".
+    """
+
+    deadline = clock() + timeout
+    previous: str | None = None
+    current = before
+    while True:
+        current = probe()
+        if current != before:
+            if previous == current:
+                return current, "changed"
+            previous = current
+        else:
+            previous = None
+        if clock() >= deadline:
+            return current, "unstable" if current != before else "unchanged"

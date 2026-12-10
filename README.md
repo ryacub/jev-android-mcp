@@ -127,12 +127,21 @@ or several do and no `index` is set, the step fails and lists the labels to
 choose from. With `stop_on_failure` (the default) the later steps are `skipped`.
 A foreground app outside `ANDROID_APP_PACKAGE` always stops the run.
 
-After each input, Jev polls the screen about every 100 ms until the hierarchy
-differs from before and then stays the same for two captures, with a 3 second
-limit. Each step reports `ui`: `changed`, `unchanged`, or `unstable`. A step that
-leaves the screen alone is not a failure. The result holds per-step `status` and
-`ms`, `failures` with their candidates, `total_ms`, and the final observation,
-which `android_act` accepts. `android_act` takes the same wait with
+After each input, Jev waits on the device until the UI is idle, then hashes the
+active window alone and repeats until that hash differs from before and repeats
+once, with a 3 second limit (`"settle": seconds` on a step changes the limit).
+Only then does it take one full capture, which the next step reuses. Each step
+reports `ui`: `changed`, `unchanged`, or `unstable`. A step that leaves the screen
+alone is not a failure, but it waits out the limit. Without uiautomator2 the wait
+polls full captures. The pinned-window check runs once per call, and again after
+`back` and `open_uri`. `scroll_until` swipes up to `max_swipes` times (default 10,
+at most 100), with one idle wait and one capture per swipe. A uiautomator2
+server-side scroll-to was tried and left out: on the Settings list it scanned for
+about 10 seconds and found nothing. Pass `animations="off"` to set the three
+system animation scales to 0 for the call; the old values are restored at the end.
+The result holds per-step `status` and `ms`, `failures` with their candidates,
+`total_ms`, and the final observation, which `android_act` accepts.
+`android_act` takes the same wait with
 `wait_seconds="auto"`.
 
 `android_run` runs a bounded Jev loop. It independently verifies Home and

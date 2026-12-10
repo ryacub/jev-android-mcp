@@ -8,6 +8,7 @@ connected on first use.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import threading
@@ -83,6 +84,24 @@ def capture(serial: str, exclude: Bounds | None = None) -> str:
         raise RuntimeError("uiautomator2 returned no active window")
     _FAILED_AT.pop(serial, None)
     return merged
+
+
+def idle_hash(serial: str, idle_ms: int = 1000) -> str:
+    """Wait for the UI to go idle on the device, then hash the active window alone.
+
+    One RPC plus one active-window dump. It tells whether the screen changed,
+    without the second dump and the popup merge of a full capture.
+    """
+
+    try:
+        device = _device(serial)
+        device.jsonrpc.waitForIdle(idle_ms)
+        xml = device.dump_hierarchy(root_in_active=True)
+    except Exception as exc:
+        with _GUARD:
+            _DEVICES.pop(serial, None)
+        raise RuntimeError(f"uiautomator2 probe failed: {exc}") from exc
+    return hashlib.sha1(xml.encode()).hexdigest()
 
 
 def release(serial: str) -> None:

@@ -56,7 +56,39 @@ class ScriptedClient:
     foreign: set[str] = field(default_factory=set)
     _pending: list[str] = field(default_factory=list)
 
+    fast: bool = False
+    settings: dict[str, str] = field(
+        default_factory=lambda: {
+            "window_animation_scale": "1.0",
+            "transition_animation_scale": "1.0",
+            "animator_duration_scale": "null",
+        }
+    )
+    dumpsys: int = 0
+    probes: int = 0
+
     def activity_dump(self) -> str:
+        self.dumpsys += 1
+        return ""
+
+    def ui_probe(self) -> str | None:
+        if not self.fast:
+            return None
+        self.probes += 1
+        if self._pending and self.lag:
+            self.lag -= 1
+        elif self._pending:
+            self.current = self._pending.pop(0)
+        return self.current
+
+    def shell(self, *args: str) -> str:
+        self.calls.append(("shell", args))
+        if args[:3] == ("settings", "get", "global"):
+            return self.settings[args[3]] + "\n"
+        if args[:3] == ("settings", "put", "global"):
+            self.settings[args[3]] = args[4]
+        if args[:3] == ("settings", "delete", "global"):
+            self.settings[args[3]] = "null"
         return ""
 
     def ui_hierarchy_xml(self, timeout: float = 30.0, exclude=None) -> str:
@@ -325,7 +357,7 @@ def test_scroll_until_is_bounded(device, monkeypatch) -> None:
 
     def endless(timeout: float = 30.0, exclude=None) -> str:
         n["i"] += 1
-        return _xml([Item(f"Row {n['i'] // 2}", 100, kind="scroll")])
+        return _xml([Item(f"Row {n['i']}", 100, kind="scroll")])
 
     monkeypatch.setattr(device, "ui_hierarchy_xml", endless)
     result = _run([{"scroll_until": "Missing"}])
@@ -489,3 +521,106 @@ def test_nested_clickables_resolve_to_the_innermost() -> None:
     observation = parse_observation(ROW_XML, "emulator-5554")
     _, node = steps.resolve(observation, "Inner", "TAP")
     assert node.bounds.right == 500
+
+
+def _non_shell(device) -> list:
+    return [c for c in device.calls if c[0] != "shell"]
+
+
+def test_fast_settle_probes_then_takes_one_full_capture(device) -> None:
+    device.fast = True
+    device.lag = 1
+    result = _run([{"tap": "More"}, {"expect": "Settings"}])
+    assert result["status"] == "completed", result["failures"]
+    assert result["steps"][0]["ui"] == "changed"
+    assert device.captures == 2
+    assert device.probes >= 3
+
+
+def test_pinned_window_is_checked_once_per_run_and_after_back(device) -> None:
+    device.fast = True
+    _run([{"tap": "More"}, {"tap": "Settings"}, {"expect": "Back up"}])
+    assert device.dumpsys == 1
+    device.dumpsys = 0
+    device.current = "settings"
+    _run([{"back": True}, {"tap": "More"}])
+    assert device.dumpsys == 2
+
+
+def test_max_swipes_overrides_the_bound(device) -> None:
+    device.current = "list"
+    result = _run([{"scroll_until": "Missing", "max_swipes": 1}])
+    assert "after 1 swipes" in result["failures"][0]["reason"]
+    with pytest.raises(ValueError, match="max_swipes"):
+        _run([{"scroll_until": "x", "max_swipes": 0}])
+
+
+def test_animations_off_sets_zero_and_restores_the_old_values(device) -> None:
+    result = _run([{"tap": "More"}], animations="off")
+    assert result["status"] == "completed"
+    assert device.settings == {
+        "window_animation_scale": "1.0",
+        "transition_animation_scale": "1.0",
+        "animator_duration_scale": "null",
+    }
+    puts = [c[1] for c in device.calls if c[0] == "shell" and c[1][1] == "put"]
+    assert ("settings", "put", "global", "window_animation_scale", "0") in puts
+
+
+def test_animations_are_restored_after_a_failure(device, monkeypatch) -> None:
+    monkeypatch.setattr(server, "_do_step", lambda *a: (_ for _ in ()).throw(KeyError("boom")))
+    with pytest.raises(KeyError):
+        _run([{"tap": "More"}], animations="off")
+    assert device.settings["window_animation_scale"] == "1.0"
+
+
+def test_animations_are_left_alone_by_default(device) -> None:
+    _run([{"tap": "More"}])
+    assert all(c[0] != "shell" for c in device.calls)
+
+
+def test_settle_fast_needs_a_change_that_repeats_once() -> None:
+    seq = iter(["a", "b", "c", "c"])
+    probe, status = steps.settle_fast(lambda: next(seq), "a")
+    assert (probe, status) == ("c", "changed")
+
+
+def test_settle_fast_reports_unchanged_and_unstable_after_the_timeout() -> None:
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 1.0
+        return now[0]
+
+    assert steps.settle_fast(lambda: "a", "a", timeout=3.0, clock=clock) == ("a", "unchanged")
+    n = iter(range(100))
+    _, status = steps.settle_fast(lambda: str(next(n)), "x", timeout=3.0, clock=clock)
+    assert status == "unstable"
+
+
+def test_settle_option_bounds_the_wait_for_an_unchanged_screen(device, monkeypatch) -> None:
+    monkeypatch.setattr(steps, "SETTLE_TIMEOUT_SECONDS", 30.0)
+    seen: list[float] = []
+    real = steps.settle
+
+    def spy(*args, timeout, **kwargs):
+        seen.append(timeout)
+        return real(*args, timeout=0.01, **kwargs)
+
+    monkeypatch.setattr(steps, "settle", spy)
+    result = _run([{"tap": "Library", "settle": 0.5}])
+    assert result["steps"][0]["ui"] == "unchanged"
+    assert seen == [0.5]
+    with pytest.raises(ValueError, match="settle"):
+        _run([{"tap": "Library", "settle": 0}])
+    with pytest.raises(ValueError, match="does not take"):
+        _run([{"expect": "x", "settle": 1}])
+
+
+def test_scroll_until_waits_for_idle_once_per_swipe_and_captures_once(device) -> None:
+    device.fast = True
+    device.current = "list"
+    result = _run([{"scroll_until": "Target"}])
+    assert result["status"] == "completed", result["failures"]
+    assert device.probes == 2
+    assert device.captures == 3
