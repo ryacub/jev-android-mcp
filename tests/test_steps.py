@@ -624,3 +624,85 @@ def test_scroll_until_waits_for_idle_once_per_swipe_and_captures_once(device) ->
     assert result["status"] == "completed", result["failures"]
     assert device.probes == 2
     assert device.captures == 3
+
+
+CHIPS_XML = """<hierarchy rotation="0">
+<node class="android.widget.FrameLayout" package="com.example.reader" enabled="true"
+      bounds="[0,0][1000,2000]">
+  <node text="All (16)" class="android.widget.Button" package="com.example.reader"
+        clickable="true" enabled="true" bounds="[0,100][300,190]" />
+  <node text="Manga (13)" class="android.widget.Button" package="com.example.reader"
+        clickable="true" enabled="true" bounds="[0,200][300,290]" />
+  <node text="Manga (14) extra" class="android.widget.Button" package="com.example.reader"
+        clickable="true" enabled="true" bounds="[0,300][300,390]" />
+  <node text="Anime (3)" class="android.widget.Button" package="com.example.reader"
+        clickable="true" enabled="true" bounds="[0,400][300,490]" />
+</node></hierarchy>"""
+
+
+def _chips() -> Observation:
+    return parse_observation(CHIPS_XML, "emulator-5554")
+
+
+def test_exact_mode_rejects_a_count_the_label_lacks() -> None:
+    with pytest.raises(steps.StepError, match=r"exact label \"Manga\""):
+        steps.resolve(_chips(), "Manga", "TAP")
+    assert not steps.is_visible(_chips(), "All")
+
+
+def test_prefix_mode_matches_the_start_and_is_case_sensitive() -> None:
+    _, node = steps.resolve(_chips(), "Anime", "TAP", match="prefix")
+    assert node.bounds.top == 400
+    assert steps.is_visible(_chips(), "All", "prefix")
+    assert not steps.is_visible(_chips(), "anime", "prefix")
+    assert not steps.is_visible(_chips(), "(16)", "prefix")
+
+
+def test_prefix_mode_with_several_matches_needs_an_index_and_names_the_mode() -> None:
+    with pytest.raises(steps.StepError, match=r"2 targets match \(prefix\)") as info:
+        steps.resolve(_chips(), "Manga", "TAP", match="prefix")
+    assert info.value.candidates[1].startswith("index 1: Manga (14) extra")
+    _, node = steps.resolve(_chips(), "Manga", "TAP", index=1, match="prefix")
+    assert node.bounds.top == 300
+
+
+def test_regex_mode_uses_fullmatch() -> None:
+    _, node = steps.resolve(_chips(), r"Manga \(\d+\)", "TAP", match="regex")
+    assert node.bounds.top == 200
+    assert steps.is_visible(_chips(), r"All \(\d+\)", "regex")
+    assert not steps.is_visible(_chips(), r"All", "regex")
+    assert not steps.is_visible(_chips(), r"\d+", "regex")
+    with pytest.raises(steps.StepError, match="regex label"):
+        steps.resolve(_chips(), r"Nope \(\d+\)", "TAP", match="regex")
+
+
+def test_parse_accepts_match_modes_and_rejects_bad_ones() -> None:
+    parsed = steps.parse_steps(
+        [
+            {"tap": "A", "match": "prefix"},
+            {"type": "x", "into": "F.*", "match": "regex"},
+            {"expect": "A", "match": "regex"},
+            {"wait_for": "A", "match": "prefix"},
+            {"scroll_until": "A", "match": "prefix"},
+            {"expect_absent": "A", "match": "exact"},
+        ],
+        KEYS,
+    )
+    assert [s.match for s in parsed] == ["prefix", "regex", "regex", "prefix", "prefix", "exact"]
+    for bad, message in [
+        ({"tap": "A", "match": "fuzzy"}, "match must be"),
+        ({"back": True, "match": "prefix"}, "match must be"),
+        ({"tap": "(", "match": "regex"}, "invalid regex"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            steps.parse_steps([bad], KEYS)
+
+
+def test_match_modes_work_through_a_run_and_failures_name_the_mode(device) -> None:
+    result = _run([{"tap": "Mo", "match": "prefix"}, {"expect": r"Set.*", "match": "regex"}])
+    assert result["status"] == "completed", result["failures"]
+    failed = _run([{"expect": "Zed", "match": "prefix"}])
+    assert "(prefix match)" in failed["failures"][0]["reason"]
+    device.current = "more"
+    failed = _run([{"tap": "Dat", "match": "prefix"}])
+    assert "2 targets match (prefix)" in failed["failures"][0]["reason"]

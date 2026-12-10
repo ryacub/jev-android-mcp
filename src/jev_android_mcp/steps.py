@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -19,6 +20,8 @@ MAX_WAIT_FOR_SECONDS = 60.0
 SETTLE_TIMEOUT_SECONDS = 3.0
 SETTLE_POLL_SECONDS = 0.1
 SCROLL_DIRECTIONS = ("up", "down", "left", "right")
+MATCH_MODES = ("exact", "prefix", "regex")
+MATCH_KINDS = frozenset({"tap", "type", "scroll_until", "expect", "expect_absent", "wait_for"})
 
 # Primary key of a step, mapped to the extra keys that kind accepts.
 STEP_KINDS: dict[str, frozenset[str]] = {
@@ -54,6 +57,7 @@ class Step:
     max_swipes: int = MAX_SCROLL_SWIPES
     timeout: float = DEFAULT_WAIT_FOR_SECONDS
     settle: float | None = None
+    match: str = "exact"
 
 
 def parse_steps(raw: list[dict[str, Any]], keys: set[str]) -> list[Step]:
@@ -68,6 +72,16 @@ def parse_steps(raw: list[dict[str, Any]], keys: set[str]) -> list[Step]:
 
 def _parse_step(i: int, raw: Any, keys: set[str]) -> Step:
     step = _parse_kind(i, raw, keys)
+    match = raw.get("match", "exact")
+    if match != "exact":
+        if match not in MATCH_MODES or step.kind not in MATCH_KINDS:
+            raise ValueError(f"step {i}: match must be one of {', '.join(MATCH_MODES)}")
+        if match == "regex":
+            try:
+                re.compile(str(step.into if step.kind == "type" else step.value))
+            except re.error as exc:
+                raise ValueError(f"step {i}: invalid regex: {exc}") from exc
+        step = replace(step, match=match)
     settle = raw.get("settle")
     if settle is None:
         return step
@@ -84,7 +98,7 @@ def _parse_kind(i: int, raw: Any, keys: set[str]) -> Step:
     if len(kinds) != 1:
         raise ValueError(f"{where} needs exactly one of: {', '.join(STEP_KINDS)}")
     kind = kinds[0]
-    extra = set(raw) - {kind} - STEP_KINDS[kind]
+    extra = set(raw) - {kind, "match"} - STEP_KINDS[kind]
     if extra:
         raise ValueError(f"{where}: {kind} does not take {', '.join(sorted(extra))}")
     value = raw[kind]
@@ -137,6 +151,14 @@ def _parse_kind(i: int, raw: Any, keys: set[str]) -> Step:
     return Step(kind, value)
 
 
+def _same(mode: str, pattern: str, text: str) -> bool:
+    if mode == "exact":
+        return text == pattern.strip()
+    if mode == "prefix":
+        return text.startswith(pattern.strip())
+    return re.fullmatch(pattern, text) is not None
+
+
 def _names(node: UiNode | None, action: Action | None = None) -> list[str]:
     names: list[str] = []
     if action is not None:
@@ -146,10 +168,12 @@ def _names(node: UiNode | None, action: Action | None = None) -> list[str]:
     return [name for name in names if name]
 
 
-def _has_descendant_text(observation: Observation, node: UiNode, target: str) -> bool:
+def _has_descendant_text(
+    observation: Observation, node: UiNode, target: str, match: str
+) -> bool:
     prefix = node.path + "/"
     return any(
-        other.path.startswith(prefix) and target in _names(other)
+        other.path.startswith(prefix) and any(_same(match, target, n) for n in _names(other))
         for other in observation.nodes
     )
 
@@ -167,8 +191,8 @@ def visible_labels(observation: Observation) -> list[str]:
     return list(seen)
 
 
-def is_visible(observation: Observation, label: str) -> bool:
-    return label.strip() in visible_labels(observation)
+def is_visible(observation: Observation, label: str, match: str = "exact") -> bool:
+    return any(_same(match, label, text) for text in visible_labels(observation))
 
 
 def _candidate_labels(
@@ -190,8 +214,11 @@ def resolve(
     label: str,
     operation: str,
     index: int | None = None,
+    match: str = "exact",
 ) -> tuple[Action, UiNode]:
-    """Return the one action of this kind whose label, text, or description is exactly `label`.
+    """Return the one action of this kind whose label, text, or description fits `label`.
+
+    `match` is "exact", "prefix" (starts with), or "regex" (re.fullmatch).
 
     No match, or several without an index, raises a StepError listing the choices.
     """
@@ -204,7 +231,8 @@ def resolve(
             continue
         node = nodes.get(action.node_id)
         if node is not None and (
-            target in _names(node, action) or _has_descendant_text(observation, node, target)
+            any(_same(match, target, name) for name in _names(node, action))
+            or _has_descendant_text(observation, node, target, match)
         ):
             matches.append((action, node))
     # A row and the control inside it both match; the innermost is the one meant.
@@ -216,19 +244,21 @@ def resolve(
     ]
     if not matches:
         raise StepError(
-            f'no {operation} target with the exact label "{target}"',
+            f'no {operation} target with the {match} label "{target}"',
             _candidate_labels(observation, operation, target),
         )
     if index is not None:
         if index >= len(matches):
             raise StepError(
-                f'index {index} is out of range: {len(matches)} targets match "{target}"',
+                f'index {index} is out of range: {len(matches)} targets match '
+                f'({match}) "{target}"',
                 _describe(matches),
             )
         return matches[index]
     if len(matches) > 1:
         raise StepError(
-            f'{len(matches)} targets match "{target}"; add "index"', _describe(matches)
+            f'{len(matches)} targets match ({match}) "{target}"; add "index"',
+            _describe(matches),
         )
     return matches[0]
 

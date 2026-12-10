@@ -810,12 +810,13 @@ def _do_step(
     client = session.client
     kind = step.kind
     if kind in {"expect", "expect_absent"}:
-        present = steps_module.is_visible(observation, step.value)
+        present = steps_module.is_visible(observation, step.value, step.match)
         if present == (kind == "expect"):
             return observation, None
         verb = "is not on screen" if kind == "expect" else "is still on screen"
         raise steps_module.StepError(
-            f'"{step.value}" {verb}', steps_module.visible_labels(observation)[:40]
+            f'"{step.value}" {verb} ({step.match} match)',
+            steps_module.visible_labels(observation)[:40],
         )
     if kind == "wait_for":
         session.probe = None
@@ -823,7 +824,7 @@ def _do_step(
         while True:
             try:
                 observation = session.capture_checked()
-                if steps_module.is_visible(observation, step.value):
+                if steps_module.is_visible(observation, step.value, step.match):
                     return observation, None
             except BoundaryError:
                 raise
@@ -832,7 +833,7 @@ def _do_step(
                     raise
             if time.monotonic() >= deadline:
                 raise steps_module.StepError(
-                    f'"{step.value}" did not appear within {step.timeout:g} s',
+                    f'"{step.value}" did not appear ({step.match} match) within {step.timeout:g} s',
                     steps_module.visible_labels(observation)[:40],
                 )
             time.sleep(steps_module.SETTLE_POLL_SECONDS)
@@ -842,10 +843,14 @@ def _do_step(
     session.begin()
     if kind == "tap":
         operation = "LONG_PRESS" if step.long else "TAP"
-        action, node = steps_module.resolve(observation, step.value, operation, step.index)
+        action, node = steps_module.resolve(
+            observation, step.value, operation, step.index, step.match
+        )
         _perform(client, observation, action, node)
     elif kind == "type":
-        action, node = steps_module.resolve(observation, step.into or "", "TYPE_TEXT")
+        action, node = steps_module.resolve(
+            observation, step.into or "", "TYPE_TEXT", match=step.match
+        )
         _perform(client, observation, action, node, text=step.value)
     elif kind == "back":
         _perform(client, observation, _required_action(observation, "BACK"), None)
@@ -875,10 +880,10 @@ def _scroll_until(
 ) -> tuple[Observation, str | None]:
     client = session.client
     moved: str | None = None
-    if steps_module.is_visible(observation, step.value):
+    if steps_module.is_visible(observation, step.value, step.match):
         return observation, None
     for swipes in range(step.max_swipes + 1):
-        if steps_module.is_visible(observation, step.value):
+        if steps_module.is_visible(observation, step.value, step.match):
             return observation, moved
         if swipes == step.max_swipes:
             break
@@ -886,7 +891,8 @@ def _scroll_until(
         node = next((n for n in observation.nodes if action and n.id == action.node_id), None)
         if action is None or node is None:
             raise steps_module.StepError(
-                f'"{step.value}" is not on screen and nothing on screen scrolls',
+                f'"{step.value}" ({step.match} match) is not on screen '
+                "and nothing on screen scrolls",
                 steps_module.visible_labels(observation)[:40],
             )
         _perform(client, observation, action, node, scroll_direction=step.direction)
@@ -894,12 +900,13 @@ def _scroll_until(
         moved = "changed" if after.fingerprint != observation.fingerprint else "unchanged"
         if after.fingerprint == observation.fingerprint:
             raise steps_module.StepError(
-                f'"{step.value}" not found: the list stopped moving after {swipes + 1} swipes',
+                f'"{step.value}" ({step.match} match) not found: the list stopped moving '
+                f"after {swipes + 1} swipes",
                 steps_module.visible_labels(after)[:40],
             )
         observation = after
     raise steps_module.StepError(
-        f'"{step.value}" not found after {step.max_swipes} swipes',
+        f'"{step.value}" ({step.match} match) not found after {step.max_swipes} swipes',
         steps_module.visible_labels(observation)[:40],
     )
 
@@ -1025,9 +1032,13 @@ def android_steps(
     {"back": true}; {"key": "ENTER"} or any android_press_key key; every step that sends
     input takes "settle": seconds (default 3) as its wait limit for a screen change;
     {"expect": "Label"} and {"expect_absent": "Label"} check the screen only;
+    tap, type (matches "into"), expect, expect_absent, wait_for and scroll_until take
+    "match": "exact" (default), "prefix" (starts with, case-sensitive) or "regex"
+    (re.fullmatch), for labels with live counts such as "Manga (13)";
     {"wait_for": "Label", "timeout": 5}; {"open_uri": "scheme://host/path"}.
 
-    Labels match the full text or content description, never a substring. No match,
+    Labels match the full text or content description in the chosen match mode,
+    never a substring unless the mode is prefix or regex. No match,
     or several matches without "index", fails the step and lists the candidates.
     After each input the call waits until the screen changes and holds still, 3 s at
     most. animations="off" sets the system animation scales to 0 for the call and
