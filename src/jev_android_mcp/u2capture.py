@@ -51,19 +51,34 @@ def _device(serial: str) -> Any:
         return device
 
 
-def capture(serial: str, exclude: Bounds | None = None) -> str:
-    """Return the merged hierarchy, raising on any failure so the caller can fall back."""
+def _dump(serial: str, exclude: Bounds | None) -> str | None:
+    device = _device(serial)
+    everything = device.dump_hierarchy(root_in_active=False)
+    active = device.dump_hierarchy(root_in_active=True)
+    return merge_u2_windows(everything, active, exclude)
 
-    try:
-        device = _device(serial)
-        everything = device.dump_hierarchy(root_in_active=False)
-        active = device.dump_hierarchy(root_in_active=True)
-        merged = merge_u2_windows(everything, active, exclude)
-    except Exception as exc:
-        with _GUARD:
-            _DEVICES.pop(serial, None)
-            _FAILED_AT[serial] = time.monotonic()
-        raise RuntimeError(f"uiautomator2 capture failed: {exc}") from exc
+
+def capture(serial: str, exclude: Bounds | None = None) -> str:
+    """Return the merged hierarchy, raising on any failure so the caller can fall back.
+
+    Another tool can kill the server between two captures. A failure drops the
+    handle and retries once on a fresh connection before the caller falls back.
+    """
+
+    merged: str | None = None
+    for attempt in (1, 2):
+        try:
+            merged = _dump(serial, exclude)
+            break
+        except Exception as exc:
+            with _GUARD:
+                _DEVICES.pop(serial, None)
+            if attempt == 1:
+                log.info("uiautomator2 capture failed on %s, reconnecting: %s", serial, exc)
+                continue
+            with _GUARD:
+                _FAILED_AT[serial] = time.monotonic()
+            raise RuntimeError(f"uiautomator2 capture failed: {exc}") from exc
     if merged is None:
         raise RuntimeError("uiautomator2 returned no active window")
     _FAILED_AT.pop(serial, None)

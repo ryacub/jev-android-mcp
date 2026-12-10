@@ -81,7 +81,9 @@ the server, which takes about two seconds. Later captures take about 0.1 to 0.2
 seconds, against about 3 seconds for the stock dump. uiautomator2 reports every
 window root but no active flag, so Jev takes a second dump of the active window
 alone and treats the other roots of the same app as popups. If uiautomator2 fails,
-Jev logs a warning, uses the stock dump, and does not retry for 60 seconds. Set
+Jev first drops the handle and reconnects once, in case another tool killed the
+server. If that also fails, Jev logs a warning, uses the stock dump, and does not
+retry for 60 seconds. Set
 `JEV_CAPTURE_BACKEND=stock` to always use the stock dump. Toast capture stops the
 server first, because the device allows one UiAutomation connection. The next
 capture restarts it.
@@ -102,6 +104,37 @@ key, or a media key, and can repeat it. It also needs a current observation ID.
 package, so no other app can receive it. `android_wait_for` polls until a text
 appears, or with `absent=true` until it is gone, and returns an observation that
 `android_act` accepts.
+## Run a known flow in one call
+
+`android_steps` runs a list of steps on the server, so a flow you already know
+costs one tool call instead of one per step. Each step reads the screen, finds its
+target, acts, and waits for the screen to change.
+
+```json
+[{"tap": "More"}, {"tap": "Settings"}, {"tap": "Data and storage"},
+ {"expect": "Create backup"}, {"back": true}, {"back": true},
+ {"tap": "Library"}, {"expect": "All (16)"}]
+```
+
+Steps: `tap` (optional `index`, 0-based in screen order, and `long`), `type` with
+`into`, `scroll_until` (at most 10 swipes, `direction` as in `android_act`),
+`back`, `key` (`ENTER` or any `android_press_key` key), `expect`, `expect_absent`,
+`wait_for` (optional `timeout`), and `open_uri`.
+
+Labels must match the full text or content description. A label inside a
+clickable row taps that row. There is no substring match. If no target matches,
+or several do and no `index` is set, the step fails and lists the labels to
+choose from. With `stop_on_failure` (the default) the later steps are `skipped`.
+A foreground app outside `ANDROID_APP_PACKAGE` always stops the run.
+
+After each input, Jev polls the screen about every 100 ms until the hierarchy
+differs from before and then stays the same for two captures, with a 3 second
+limit. Each step reports `ui`: `changed`, `unchanged`, or `unstable`. A step that
+leaves the screen alone is not a failure. The result holds per-step `status` and
+`ms`, `failures` with their candidates, `total_ms`, and the final observation,
+which `android_act` accepts. `android_act` takes the same wait with
+`wait_seconds="auto"`.
+
 `android_run` runs a bounded Jev loop. It independently verifies Home and
 orientation goals. Callers can supply application-specific completion checks
 through `run_jev`.

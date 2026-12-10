@@ -15,6 +15,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from jev_android_mcp import steps as steps_module
 from jev_android_mcp.adb import AdbClient, AdbError
 from jev_android_mcp.agent import completion_oracle_for_goal, run_jev
 from jev_android_mcp.gesture import plan_gesture
@@ -173,9 +174,13 @@ def _allowed_packages() -> set[str]:
     return set(_configured_packages())
 
 
+class BoundaryError(AdbError):
+    """The foreground package is outside the configured list."""
+
+
 def _check_boundary(observation: Observation) -> Observation:
     if observation.package not in _allowed_packages() | SYSTEM_PACKAGES:
-        raise AdbError(
+        raise BoundaryError(
             f"Foreground package {observation.package} is not in {PACKAGE_ENV} "
             f"({', '.join(_configured_packages())}). "
             f"Add it to {PACKAGE_ENV} and restart the server."
@@ -346,6 +351,36 @@ def _next_observation(client: AdbClient) -> dict[str, Any] | None:
     }
 
 
+def _capture_observation(client: AdbClient) -> Observation:
+    pinned = _allowed_pinned_window(client)
+    xml = client.ui_hierarchy_xml(exclude=pinned[1] if pinned else None)
+    return parse_observation(xml, client.serial or "unknown", pinned=pinned)
+
+
+def _accept(observation: Observation) -> None:
+    _check_boundary(observation)
+    _remember(observation)
+
+
+def _settle_observation(client: AdbClient, before: str) -> tuple[Observation, str]:
+    return steps_module.settle(
+        lambda: _capture_observation(client),
+        _accept,
+        before,
+        timeout=steps_module.SETTLE_TIMEOUT_SECONDS,
+        poll=steps_module.SETTLE_POLL_SECONDS,
+    )
+
+
+def _settled_payload(client: AdbClient, before: str) -> dict[str, Any] | None:
+    try:
+        observation, _ = _settle_observation(client, before)
+    except AdbError as exc:
+        LOGGER.warning("Unable to capture post-action observation: %s", exc)
+        return None
+    return _observation_payload(observation)
+
+
 def _dismiss_pip(client: AdbClient, node: UiNode) -> None:
     if _allowed_pinned_window(client) != (node.package, node.bounds):
         raise ValueError("Picture-in-picture window changed; observe again")
@@ -389,42 +424,22 @@ def _point_in(node: UiNode, fraction: list[float]) -> tuple[int, int]:
     return x, y
 
 
-def _act(
-    observation_id: str,
-    action_id: str,
+def _perform(
+    client: AdbClient,
+    cached: Observation,
+    action: Action,
+    node: UiNode | None,
     text: str | None = None,
     scroll_direction: str = "up",
-    wait_seconds: float = 0.5,
-    serial: str | None = None,
     drag_from: list[float] | None = None,
     drag_to: list[float] | None = None,
     drag_ms: int = DEFAULT_DRAG_MS,
     gesture: list[dict[str, Any]] | None = None,
     toast_timeout_seconds: float | None = None,
-) -> dict[str, Any]:
-    if scroll_direction not in SCROLL_DIRECTIONS:
-        raise ValueError("scroll_direction must be 'up', 'down', 'left', or 'right'")
-    if not 0.0 <= wait_seconds <= 5.0:
-        raise ValueError("wait_seconds must be between 0 and 5")
-    for point in (drag_from, drag_to):
-        if point is not None and (len(point) != 2 or not all(0.0 <= v <= 1.0 for v in point)):
-            raise ValueError("drag_from and drag_to must be [x, y] fractions between 0 and 1")
-    if not MIN_DRAG_MS <= drag_ms <= MAX_DRAG_MS:
-        raise ValueError(f"drag_ms must be between {MIN_DRAG_MS} and {MAX_DRAG_MS}")
-
-    client = _client(serial)
-    cached = _cached(client, observation_id)
-    action = _find_action(cached, action_id)
-    node = _find_node(cached, action.node_id)
-
-    if toast_timeout_seconds is not None:
-        if not 0.0 < toast_timeout_seconds <= 5.0:
-            raise ValueError("toast_timeout_seconds must be above 0 and at most 5")
-        if action.operation not in {"TAP", "LONG_PRESS"}:
-            raise ValueError("Toast capture is available for app taps and long presses only")
+) -> dict[str, Any] | None:
+    """Send the input for one action of an observation; return a captured toast, if any."""
 
     toast = None
-    action_started = time.perf_counter()
     if action.operation in {"TAP", "LONG_PRESS"}:
         if node is None:
             raise ValueError(f"{action.operation} action has no node")
@@ -504,14 +519,71 @@ def _act(
         pass
     else:
         raise ValueError(f"Unsupported action operation: {action.operation}")
+    return toast
+
+
+def _act(
+    observation_id: str,
+    action_id: str,
+    text: str | None = None,
+    scroll_direction: str = "up",
+    wait_seconds: float | Literal["auto"] = 0.5,
+    serial: str | None = None,
+    drag_from: list[float] | None = None,
+    drag_to: list[float] | None = None,
+    drag_ms: int = DEFAULT_DRAG_MS,
+    gesture: list[dict[str, Any]] | None = None,
+    toast_timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    if scroll_direction not in SCROLL_DIRECTIONS:
+        raise ValueError("scroll_direction must be 'up', 'down', 'left', or 'right'")
+    auto = wait_seconds == "auto"
+    if not auto and not (isinstance(wait_seconds, int | float) and 0.0 <= wait_seconds <= 5.0):
+        raise ValueError('wait_seconds must be between 0 and 5, or "auto"')
+    for point in (drag_from, drag_to):
+        if point is not None and (len(point) != 2 or not all(0.0 <= v <= 1.0 for v in point)):
+            raise ValueError("drag_from and drag_to must be [x, y] fractions between 0 and 1")
+    if not MIN_DRAG_MS <= drag_ms <= MAX_DRAG_MS:
+        raise ValueError(f"drag_ms must be between {MIN_DRAG_MS} and {MAX_DRAG_MS}")
+
+    client = _client(serial)
+    cached = _cached(client, observation_id)
+    action = _find_action(cached, action_id)
+    node = _find_node(cached, action.node_id)
+
+    if toast_timeout_seconds is not None:
+        if not 0.0 < toast_timeout_seconds <= 5.0:
+            raise ValueError("toast_timeout_seconds must be above 0 and at most 5")
+        if action.operation not in {"TAP", "LONG_PRESS"}:
+            raise ValueError("Toast capture is available for app taps and long presses only")
+
+    action_started = time.perf_counter()
+    toast = _perform(
+        client,
+        cached,
+        action,
+        node,
+        text,
+        scroll_direction,
+        drag_from,
+        drag_to,
+        drag_ms,
+        gesture,
+        toast_timeout_seconds,
+    )
 
     action_ms = round((time.perf_counter() - action_started) * 1000)
     wait_started = time.perf_counter()
-    if wait_seconds:
-        time.sleep(wait_seconds)
+    if wait_seconds and not auto:
+        time.sleep(float(wait_seconds))
     wait_ms = round((time.perf_counter() - wait_started) * 1000)
     capture_started = time.perf_counter()
-    next_state = _next_observation(client) if action.operation not in {"DONE", "BLOCKED"} else None
+    if action.operation in {"DONE", "BLOCKED"}:
+        next_state = None
+    elif auto:
+        next_state = _settled_payload(client, cached.fingerprint)
+    else:
+        next_state = _next_observation(client)
     observation_timings = next_state.pop("_timings_ms", {}) if next_state else {}
     return {
         "status": "completed",
@@ -536,7 +608,7 @@ def android_act(
     action_id: str,
     text: str | None = None,
     scroll_direction: str = "up",
-    wait_seconds: float = 0.5,
+    wait_seconds: float | Literal["auto"] = 0.5,
     serial: str | None = None,
     detail: Detail = "compact",
     drag_from: list[float] | None = None,
@@ -552,6 +624,9 @@ def android_act(
 
     scroll_direction names the finger movement: "up" reveals content below, "left"
     reveals content to the right.
+
+    wait_seconds is a fixed pause in seconds. "auto" instead polls the screen until
+    it differs from the observation and then holds still (3 s at most).
 
     DRAG moves one finger from drag_from to drag_to over drag_ms milliseconds. Each
     point is [x, y] as fractions of the node bounds: [0, 0] is the top-left corner,
@@ -621,6 +696,15 @@ def android_press_key(
     }
 
 
+def _start_uri(client: AdbClient, uri: str, package: str) -> str:
+    if len(uri) > MAX_URI_CHARS or not URI_PATTERN.fullmatch(uri):
+        raise ValueError("uri must be one absolute URI such as scheme://host/path")
+    output = client.open_uri(uri, package)
+    if "Error" in output:
+        raise ValueError(output.strip())
+    return output
+
+
 @mcp.tool(annotations=MUTATING)
 @_report_failures
 def android_open_uri(
@@ -632,21 +716,200 @@ def android_open_uri(
 ) -> dict[str, Any]:
     """Open a deep link with a VIEW intent that only a configured package can receive."""
 
-    if len(uri) > MAX_URI_CHARS or not URI_PATTERN.fullmatch(uri):
-        raise ValueError("uri must be one absolute URI such as scheme://host/path")
-    package = _validate_package(package or _configured_package())
     if not 0.0 <= wait_seconds <= 5.0:
         raise ValueError("wait_seconds must be between 0 and 5")
+    package = _validate_package(package or _configured_package())
     client = _client(serial)
-    output = client.open_uri(uri, package)
-    if "Error" in output:
-        raise ValueError(output.strip())
+    output = _start_uri(client, uri, package)
     return {
         "status": "completed",
         "package": package,
         "output": output.strip(),
         "next_observation": _shape(_settle(client, wait_seconds), detail),
     }
+
+
+def _do_step(
+    client: AdbClient, step: steps_module.Step, observation: Observation
+) -> tuple[Observation, str | None]:
+    """Run one step against the current observation.
+
+    Returns the observation to use next and, for a step that sent input, whether
+    the screen "changed", stayed "unchanged", or kept moving ("unstable").
+    """
+
+    kind = step.kind
+    if kind in {"expect", "expect_absent"}:
+        present = steps_module.is_visible(observation, step.value)
+        if present == (kind == "expect"):
+            return observation, None
+        verb = "is not on screen" if kind == "expect" else "is still on screen"
+        raise steps_module.StepError(
+            f'"{step.value}" {verb}', steps_module.visible_labels(observation)[:40]
+        )
+    if kind == "wait_for":
+        deadline = time.monotonic() + step.timeout
+        while True:
+            try:
+                observation = _capture_observation(client)
+                _accept(observation)
+                if steps_module.is_visible(observation, step.value):
+                    return observation, None
+            except BoundaryError:
+                raise
+            except AdbError:
+                if time.monotonic() >= deadline:
+                    raise
+            if time.monotonic() >= deadline:
+                raise steps_module.StepError(
+                    f'"{step.value}" did not appear within {step.timeout:g} s',
+                    steps_module.visible_labels(observation)[:40],
+                )
+            time.sleep(steps_module.SETTLE_POLL_SECONDS)
+
+    before = observation.fingerprint
+    if kind == "tap":
+        operation = "LONG_PRESS" if step.long else "TAP"
+        action, node = steps_module.resolve(observation, step.value, operation, step.index)
+        _perform(client, observation, action, node)
+    elif kind == "type":
+        action, node = steps_module.resolve(observation, step.into or "", "TYPE_TEXT")
+        _perform(client, observation, action, node, text=step.value)
+    elif kind == "back":
+        _perform(client, observation, _required_action(observation, "BACK"), None)
+    elif kind == "key":
+        if step.value == "ENTER":
+            _perform(client, observation, _required_action(observation, "PRESS_ENTER"), None)
+        else:
+            client.press_keys(f"KEYCODE_{step.value}", 1)
+    elif kind == "open_uri":
+        _start_uri(client, step.value, _configured_package())
+    elif kind == "scroll_until":
+        return _scroll_until(client, step, observation)
+    else:
+        raise ValueError(f"Unsupported step: {kind}")
+    return _settle_observation(client, before)
+
+
+def _required_action(observation: Observation, operation: str) -> Action:
+    action = steps_module.first_action(observation, operation)
+    if action is None:
+        raise steps_module.StepError(f"the observation offers no {operation} action")
+    return action
+
+
+def _scroll_until(
+    client: AdbClient, step: steps_module.Step, observation: Observation
+) -> tuple[Observation, str | None]:
+    moved: str | None = None
+    for swipes in range(steps_module.MAX_SCROLL_SWIPES + 1):
+        if steps_module.is_visible(observation, step.value):
+            return observation, moved
+        if swipes == steps_module.MAX_SCROLL_SWIPES:
+            break
+        action = steps_module.first_action(observation, "SCROLL")
+        node = next((n for n in observation.nodes if action and n.id == action.node_id), None)
+        if action is None or node is None:
+            raise steps_module.StepError(
+                f'"{step.value}" is not on screen and nothing on screen scrolls',
+                steps_module.visible_labels(observation)[:40],
+            )
+        _perform(client, observation, action, node, scroll_direction=step.direction)
+        after, moved = _settle_observation(client, observation.fingerprint)
+        if after.fingerprint == observation.fingerprint:
+            raise steps_module.StepError(
+                f'"{step.value}" not found: the list stopped moving after {swipes + 1} swipes',
+                steps_module.visible_labels(after)[:40],
+            )
+        observation = after
+    raise steps_module.StepError(
+        f'"{step.value}" not found after {steps_module.MAX_SCROLL_SWIPES} swipes',
+        steps_module.visible_labels(observation)[:40],
+    )
+
+
+def _run_steps(
+    steps: list[dict[str, Any]],
+    serial: str | None = None,
+    detail: Detail = "compact",
+    stop_on_failure: bool = True,
+) -> dict[str, Any]:
+    parsed = steps_module.parse_steps(steps, KEYS)
+    client = _client(serial)
+    started = time.perf_counter()
+    observation = _capture_observation(client)
+    _accept(observation)
+    results: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    halted = False
+    for i, (raw, step) in enumerate(zip(steps, parsed, strict=True)):
+        if halted:
+            results.append({"i": i, "step": raw, "status": "skipped", "ms": 0})
+            continue
+        step_started = time.perf_counter()
+        entry: dict[str, Any] = {"i": i, "step": raw}
+        stop = False
+        try:
+            observation, ui = _do_step(client, step, observation)
+            entry["status"] = "ok"
+            if ui is not None:
+                entry["ui"] = ui
+        except steps_module.StepError as failure:
+            entry["status"] = "failed"
+            failures.append({"i": i, "reason": failure.reason, "candidates": failure.candidates})
+            stop = stop_on_failure
+        except BoundaryError as exc:
+            entry["status"] = "failed"
+            failures.append({"i": i, "reason": str(exc), "candidates": []})
+            stop = True
+        except (AdbError, ValueError) as exc:
+            entry["status"] = "failed"
+            failures.append({"i": i, "reason": str(exc), "candidates": []})
+            stop = stop_on_failure
+            try:
+                observation = _capture_observation(client)
+                _accept(observation)
+            except AdbError:
+                stop = True
+        entry["ms"] = round((time.perf_counter() - step_started) * 1000)
+        results.append(entry)
+        halted = stop
+    return {
+        "status": "failed" if failures else "completed",
+        "steps": results,
+        "failures": failures,
+        "total_ms": round((time.perf_counter() - started) * 1000),
+        "final_observation": _shape(_observation_payload(observation), detail),
+    }
+
+
+@mcp.tool(annotations=MUTATING)
+@_report_failures
+def android_steps(
+    steps: list[dict[str, Any]],
+    serial: str | None = None,
+    detail: Detail = "compact",
+    stop_on_failure: bool = True,
+) -> dict[str, Any]:
+    """Run a known multi-step flow in one call. Each step finds its target by exact label.
+
+    Steps (one kind per object):
+    {"tap": "Label"} with optional "index" (0-based, in screen order) and "long": true;
+    {"type": "text", "into": "Field label"};
+    {"scroll_until": "Label", "direction": "up"} (at most 10 swipes; "up" reveals below);
+    {"back": true}; {"key": "ENTER"} or any android_press_key key;
+    {"expect": "Label"} and {"expect_absent": "Label"} check the screen only;
+    {"wait_for": "Label", "timeout": 5}; {"open_uri": "scheme://host/path"}.
+
+    Labels match the full text or content description, never a substring. No match,
+    or several matches without "index", fails the step and lists the candidates.
+    After each input the call waits until the screen changes and holds still, 3 s at
+    most. A package outside ANDROID_APP_PACKAGE always stops the run. Returns the
+    per-step status and time, the failures, and the final observation, which
+    android_act accepts.
+    """
+
+    return _run_steps(steps, serial, detail, stop_on_failure)
 
 
 @mcp.tool(annotations=READ_ONLY)

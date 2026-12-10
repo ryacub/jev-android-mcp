@@ -1,0 +1,491 @@
+from dataclasses import dataclass, field
+
+import pytest
+
+from jev_android_mcp import server, steps
+from jev_android_mcp.adb import AdbError
+from jev_android_mcp.models import Observation
+from jev_android_mcp.state import parse_observation
+
+PACKAGE = "com.example.reader"
+
+
+@dataclass
+class Item:
+    label: str
+    top: int
+    kind: str = "button"
+    goes_to: str | None = None
+
+
+def _xml(items: list[Item], package: str = PACKAGE) -> str:
+    nodes = []
+    for item in items:
+        clickable = "true" if item.kind in {"button", "edit"} else "false"
+        cls = {
+            "button": "android.widget.Button",
+            "edit": "android.widget.EditText",
+            "text": "android.widget.TextView",
+            "scroll": "android.widget.ScrollView",
+        }[item.kind]
+        scrollable = "true" if item.kind == "scroll" else "false"
+        bounds = f"[0,{item.top}][1000,{item.top + 90}]"
+        nodes.append(
+            f'<node text="{item.label}" class="{cls}" package="{package}" clickable="{clickable}"'
+            f' enabled="true" focusable="true" scrollable="{scrollable}" bounds="{bounds}" />'
+        )
+    return (
+        '<hierarchy rotation="0"><node class="android.widget.FrameLayout"'
+        f' package="{package}" bounds="[0,0][1000,2000]" enabled="true">'
+        + "".join(nodes)
+        + "</node></hierarchy>"
+    )
+
+
+@dataclass
+class ScriptedClient:
+    """A device whose screens change when a labelled button is tapped."""
+
+    screens: dict[str, list[Item]]
+    current: str
+    package: str = PACKAGE
+    serial: str = "emulator-5554"
+    calls: list[tuple[str, tuple[object, ...]]] = field(default_factory=list)
+    captures: int = 0
+    lag: int = 0
+    foreign: set[str] = field(default_factory=set)
+    _pending: list[str] = field(default_factory=list)
+
+    def activity_dump(self) -> str:
+        return ""
+
+    def ui_hierarchy_xml(self, timeout: float = 30.0, exclude=None) -> str:
+        self.captures += 1
+        if self._pending and self.lag:
+            self.lag -= 1
+        elif self._pending:
+            self.current = self._pending.pop(0)
+        package = "com.other.app" if self.current in self.foreign else self.package
+        return _xml(self.screens[self.current], package)
+
+    def _go(self, target: str | None) -> None:
+        if target:
+            self._pending.append(target)
+
+    def tap(self, x: int, y: int) -> str:
+        self.calls.append(("tap", (x, y)))
+        for item in self.screens[self.current]:
+            if item.top <= y < item.top + 90:
+                self._go(item.goes_to)
+        return ""
+
+    def long_press(self, x: int, y: int) -> str:
+        self.calls.append(("long_press", (x, y)))
+        return ""
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> str:
+        self.calls.append(("swipe", (x1, y1, x2, y2)))
+        scroll = next((i for i in self.screens[self.current] if i.kind == "scroll"), None)
+        if scroll is not None:
+            self._go(scroll.goes_to)
+        return ""
+
+    def type_text(self, text: str) -> str:
+        self.calls.append(("type_text", (text,)))
+        return ""
+
+    def back(self) -> str:
+        self.calls.append(("back", ()))
+        self._go("home")
+        return ""
+
+    def press_enter(self) -> str:
+        self.calls.append(("press_enter", ()))
+        return ""
+
+    def press_keys(self, keycode: str, repeat: int) -> str:
+        self.calls.append(("press_keys", (keycode, repeat)))
+        return ""
+
+    def open_uri(self, uri: str, package: str) -> str:
+        self.calls.append(("open_uri", (uri, package)))
+        self._go("home")
+        return "Starting: Intent"
+
+
+SCREENS = {
+    "home": [
+        Item("Library", 100, goes_to="home"),
+        Item("More", 300, goes_to="more"),
+        Item("Welcome", 500, kind="text"),
+    ],
+    "more": [
+        Item("Settings", 100, goes_to="settings"),
+        Item("Data", 300, goes_to="data"),
+        Item("Data", 500, goes_to="data"),
+    ],
+    "settings": [Item("Search", 100, kind="edit"), Item("Back up", 300, goes_to="home")],
+    "data": [Item("Create backup", 100, kind="text")],
+    "list": [Item("Row 1", 100, kind="scroll", goes_to="list2")],
+    "list2": [Item("Row 1", 100, kind="scroll", goes_to="list3"), Item("Row 2", 400, kind="text")],
+    "list3": [Item("Row 1", 100, kind="scroll"), Item("Target", 400, kind="text")],
+}
+
+
+@pytest.fixture
+def device(monkeypatch):
+    monkeypatch.setenv("ANDROID_APP_PACKAGE", PACKAGE)
+    monkeypatch.setattr(steps, "SETTLE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(steps, "SETTLE_POLL_SECONDS", 0.0)
+    server._OBSERVATIONS.clear()
+    client = ScriptedClient(SCREENS, "home")
+    monkeypatch.setattr(server, "_client", lambda serial: client)
+    return client
+
+
+def _run(steps_: list[dict], **kwargs):
+    return server._run_steps(steps_, **kwargs)
+
+
+def _observation(screen: str) -> Observation:
+    return parse_observation(_xml(SCREENS[screen]), "emulator-5554")
+
+
+KEYS = {"SPACE", "TAB"}
+
+
+def test_parse_accepts_each_kind() -> None:
+    parsed = steps.parse_steps(
+        [
+            {"tap": "A", "index": 1, "long": True},
+            {"type": "hi", "into": "Field"},
+            {"scroll_until": "B", "direction": "down"},
+            {"back": True},
+            {"key": "ENTER"},
+            {"key": "SPACE"},
+            {"expect": "C"},
+            {"expect_absent": "D"},
+            {"wait_for": "E", "timeout": 2},
+            {"open_uri": "app://x/y"},
+        ],
+        KEYS,
+    )
+    assert [s.kind for s in parsed][:3] == ["tap", "type", "scroll_until"]
+    assert parsed[0].index == 1 and parsed[0].long
+    assert parsed[2].direction == "down"
+    assert parsed[8].timeout == 2.0
+
+
+@pytest.mark.parametrize(
+    ("bad", "message"),
+    [
+        ([], "non-empty"),
+        ([{}], "exactly one"),
+        ([{"tap": "A", "back": True}], "exactly one"),
+        ([{"tap": "A", "into": "x"}], "does not take into"),
+        ([{"tap": ""}], "non-empty string"),
+        ([{"tap": "A", "index": -1}], "index"),
+        ([{"type": "x"}], "into"),
+        ([{"back": False}], "back"),
+        ([{"key": "NOPE"}], "key must be"),
+        ([{"scroll_until": "A", "direction": "sideways"}], "direction"),
+        ([{"wait_for": "A", "timeout": 0}], "timeout"),
+        (["tap"], "object"),
+    ],
+)
+def test_parse_rejects_bad_steps_before_any_input(bad, message, device) -> None:
+    with pytest.raises(ValueError, match=message):
+        _run(bad)
+    assert device.calls == []
+    assert device.captures == 0
+
+
+def test_flow_runs_in_one_call_and_waits_for_the_screen(device) -> None:
+    device.lag = 2
+    result = _run(
+        [
+            {"expect": "Welcome"},
+            {"tap": "More"},
+            {"expect": "Settings"},
+            {"tap": "Settings"},
+            {"expect": "Back up"},
+            {"tap": "Back up"},
+            {"expect": "Welcome"},
+            {"expect_absent": "Settings"},
+        ]
+    )
+    assert result["status"] == "completed", result["failures"]
+    assert [s["status"] for s in result["steps"]] == ["ok"] * 8
+    assert result["steps"][1]["ui"] == "changed"
+    assert "ui" not in result["steps"][0]
+    assert all({"i", "step", "status", "ms"} <= set(s) for s in result["steps"])
+    assert "Welcome" in result["final_observation"]["screen_text"]
+    assert "nodes" not in result["final_observation"]
+    assert server._OBSERVATIONS["emulator-5554"].fingerprint
+
+
+def test_missing_label_fails_with_near_matches_first(device) -> None:
+    result = _run([{"tap": "More"}, {"tap": "settings"}, {"expect": "Settings"}])
+    assert result["status"] == "failed"
+    failure = result["failures"][0]
+    assert failure["i"] == 1
+    assert 'exact label "settings"' in failure["reason"]
+    assert failure["candidates"][0] == "Settings"
+    assert [s["status"] for s in result["steps"]] == ["ok", "failed", "skipped"]
+    assert ("tap", (500, 345)) not in device.calls[1:]
+
+
+def test_substring_never_matches(device) -> None:
+    result = _run([{"tap": "Mor"}])
+    assert result["status"] == "failed"
+    assert device.calls == []
+
+
+def test_ambiguous_label_lists_candidates_and_index_picks_one(device) -> None:
+    device.current = "more"
+    failed = _run([{"tap": "Data"}])
+    failure = failed["failures"][0]
+    assert "2 targets match" in failure["reason"]
+    assert failure["candidates"][0].startswith("index 0: Data")
+    assert failure["candidates"][1].startswith("index 1: Data")
+    assert device.calls == []
+
+    device.current = "more"
+    picked = _run([{"tap": "Data", "index": 1}, {"expect": "Create backup"}])
+    assert picked["status"] == "completed"
+    assert device.calls == [("tap", (500, 545))]
+
+    device.current = "more"
+    out_of_range = _run([{"tap": "Data", "index": 5}])
+    assert "out of range" in out_of_range["failures"][0]["reason"]
+
+
+def test_stop_on_failure_false_runs_the_rest(device) -> None:
+    result = _run([{"tap": "Nope"}, {"expect": "Welcome"}], stop_on_failure=False)
+    assert [s["status"] for s in result["steps"]] == ["failed", "ok"]
+    assert result["status"] == "failed"
+
+
+def test_expect_and_expect_absent_only_check(device) -> None:
+    result = _run([{"expect": "Nothing here"}], detail="full")
+    failure = result["failures"][0]
+    assert '"Nothing here" is not on screen' in failure["reason"]
+    assert "Welcome" in failure["candidates"]
+    assert "nodes" in result["final_observation"]
+
+    result = _run([{"expect_absent": "Welcome"}])
+    assert "still on screen" in result["failures"][0]["reason"]
+    assert device.calls == []
+
+
+def test_type_back_key_and_long_press(device) -> None:
+    device.current = "settings"
+    result = _run(
+        [
+            {"type": "hello", "into": "Search"},
+            {"key": "ENTER"},
+            {"key": "SPACE"},
+            {"back": True},
+            {"expect": "Welcome"},
+        ]
+    )
+    assert result["status"] == "completed", result["failures"]
+    assert [c[0] for c in device.calls] == ["type_text", "press_enter", "press_keys", "back"]
+    assert device.calls[2] == ("press_keys", ("KEYCODE_SPACE", 1))
+
+
+def test_long_tap_needs_a_long_clickable_target(device) -> None:
+    result = _run([{"tap": "More", "long": True}])
+    assert "LONG_PRESS" in result["failures"][0]["reason"]
+
+
+def test_open_uri_uses_the_configured_package(device) -> None:
+    device.current = "more"
+    result = _run([{"open_uri": "app://home"}, {"expect": "Welcome"}])
+    assert result["status"] == "completed"
+    assert device.calls == [("open_uri", ("app://home", PACKAGE))]
+
+
+def test_scroll_until_swipes_until_the_label_shows(device) -> None:
+    device.current = "list"
+    result = _run([{"scroll_until": "Target"}])
+    assert result["status"] == "completed", result["failures"]
+    assert [c[0] for c in device.calls] == ["swipe", "swipe"]
+
+
+def test_scroll_until_stops_when_the_list_stops_moving(device) -> None:
+    device.current = "list3"
+    result = _run([{"scroll_until": "Missing"}])
+    assert "stopped moving" in result["failures"][0]["reason"]
+    assert len(device.calls) == 1
+
+
+def test_scroll_until_is_bounded(device, monkeypatch) -> None:
+    n = {"i": 0}
+
+    def endless(timeout: float = 30.0, exclude=None) -> str:
+        n["i"] += 1
+        return _xml([Item(f"Row {n['i'] // 2}", 100, kind="scroll")])
+
+    monkeypatch.setattr(device, "ui_hierarchy_xml", endless)
+    result = _run([{"scroll_until": "Missing"}])
+    assert "after 10 swipes" in result["failures"][0]["reason"]
+    assert len(device.calls) == 10
+
+
+def test_wait_for_times_out_with_a_reason(device) -> None:
+    result = _run([{"wait_for": "Never", "timeout": 0.05}])
+    assert "did not appear" in result["failures"][0]["reason"]
+
+
+def test_wait_for_sees_a_late_label(device) -> None:
+    device.lag = 1
+    device._pending.append("more")
+    result = _run([{"wait_for": "Settings", "timeout": 2}])
+    assert result["status"] == "completed"
+
+
+def test_foreign_package_stops_the_run_even_with_stop_on_failure_false(device) -> None:
+    device.foreign = {"more"}
+    result = _run(
+        [{"tap": "More"}, {"tap": "Settings"}, {"expect": "x"}], stop_on_failure=False
+    )
+    assert result["status"] == "failed"
+    assert "is not in ANDROID_APP_PACKAGE" in result["failures"][0]["reason"]
+    assert [s["status"] for s in result["steps"]] == ["failed", "skipped", "skipped"]
+
+
+def test_settle_waits_for_a_change_then_two_equal_captures() -> None:
+    a, b, c = (_observation(n) for n in ("home", "more", "settings"))
+    sequence = [a, a, b, c, c, c]
+    taken: list[Observation] = []
+
+    def capture() -> Observation:
+        taken.append(sequence[len(taken)])
+        return taken[-1]
+
+    result, status = steps.settle(capture, lambda o: None, a.fingerprint, sleep=lambda s: None)
+    assert (result.fingerprint, status) == (c.fingerprint, "changed")
+    assert len(taken) == 5
+
+
+def test_settle_reports_unchanged_after_the_timeout() -> None:
+    a = _observation("home")
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += 1.0
+
+    result, status = steps.settle(
+        lambda: a, lambda o: None, a.fingerprint, timeout=3.0, sleep=sleep, clock=clock
+    )
+    assert status == "unchanged"
+    assert result is a
+
+
+def test_settle_reports_unstable_when_it_keeps_changing() -> None:
+    views = [_observation(n) for n in ("home", "more", "settings")]
+    count = [0]
+    now = [0.0]
+
+    def capture() -> Observation:
+        count[0] += 1
+        return views[count[0] % 3]
+
+    def sleep(seconds: float) -> None:
+        now[0] += 1.0
+
+    base = _observation("data")
+    _, status = steps.settle(
+        capture, lambda o: None, base.fingerprint, timeout=5.0, sleep=sleep, clock=lambda: now[0]
+    )
+    assert status == "unstable"
+
+
+def test_settle_retries_failed_captures_and_raises_the_last_if_none_work() -> None:
+    a, b = _observation("home"), _observation("more")
+    calls = [AdbError("busy"), b, b]
+
+    def capture() -> Observation:
+        item = calls.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    _, status = steps.settle(capture, lambda o: None, a.fingerprint, sleep=lambda s: None)
+    assert status == "changed"
+
+    now = [0.0]
+
+    def always_fails() -> Observation:
+        raise AdbError("down")
+
+    def sleep(seconds: float) -> None:
+        now[0] += 1.0
+
+    with pytest.raises(AdbError, match="down"):
+        steps.settle(always_fails, lambda o: None, a.fingerprint, sleep=sleep, clock=lambda: now[0])
+
+
+def test_settle_lets_the_check_stop_the_poll() -> None:
+    a = _observation("home")
+
+    def check(observation: Observation) -> None:
+        raise server.BoundaryError("outside")
+
+    with pytest.raises(server.BoundaryError):
+        steps.settle(lambda: a, check, a.fingerprint, sleep=lambda s: None)
+
+
+def test_android_act_auto_waits_for_the_screen_to_change(device) -> None:
+    server._observe()
+    observation = server._OBSERVATIONS["emulator-5554"]
+    action = next(a for a in observation.actions if a.label == "More")
+    device.lag = 2
+    result = server._act(observation.observation_id, action.id, wait_seconds="auto")
+    assert "Settings" in [n["text"] for n in result["next_observation"]["nodes"]]
+
+
+def test_android_act_rejects_other_wait_strings(device) -> None:
+    server._observe()
+    observation = server._OBSERVATIONS["emulator-5554"]
+    with pytest.raises(ValueError, match="auto"):
+        server._act(observation.observation_id, observation.actions[0].id, wait_seconds="soon")
+
+
+ROW_XML = """<hierarchy rotation="0">
+<node class="android.widget.FrameLayout" package="com.example.reader" enabled="true"
+      bounds="[0,0][1000,2000]">
+  <node class="android.view.View" package="com.example.reader" clickable="true" enabled="true"
+        bounds="[0,100][1000,300]">
+    <node text="Data and storage" class="android.widget.TextView" package="com.example.reader"
+          enabled="true" bounds="[0,100][1000,180]" />
+    <node text="Backups, space" class="android.widget.TextView" package="com.example.reader"
+          enabled="true" bounds="[0,180][1000,300]" />
+  </node>
+  <node class="android.view.View" package="com.example.reader" clickable="true" enabled="true"
+        bounds="[0,400][1000,600]">
+    <node class="android.view.View" package="com.example.reader" clickable="true"
+          enabled="true" bounds="[0,400][500,600]">
+      <node text="Inner" class="android.widget.TextView" package="com.example.reader"
+            enabled="true" bounds="[0,400][500,600]" />
+    </node>
+  </node>
+</node></hierarchy>"""
+
+
+def test_a_label_inside_a_clickable_row_taps_the_row() -> None:
+    observation = parse_observation(ROW_XML, "emulator-5554")
+    _, node = steps.resolve(observation, "Data and storage", "TAP")
+    assert node.bounds.top == 100
+    with pytest.raises(steps.StepError):
+        steps.resolve(observation, "Data", "TAP")
+
+
+def test_nested_clickables_resolve_to_the_innermost() -> None:
+    observation = parse_observation(ROW_XML, "emulator-5554")
+    _, node = steps.resolve(observation, "Inner", "TAP")
+    assert node.bounds.right == 500

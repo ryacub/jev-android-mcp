@@ -158,7 +158,7 @@ def test_u2_failure_falls_back_to_stock_with_a_warning_then_backs_off(
         assert client.ui_hierarchy_xml() == plain
 
     assert "falling back to the stock uiautomator dump" in caplog.text
-    assert attempts == [SERIAL]
+    assert attempts == [SERIAL, SERIAL]
 
 
 def test_u2_dump_error_drops_the_handle_and_retries_after_the_backoff(monkeypatch) -> None:
@@ -177,8 +177,33 @@ def test_u2_dump_error_drops_the_handle_and_retries_after_the_backoff(monkeypatc
 
     monkeypatch.setattr(u2capture, "RETRY_AFTER_FAILURE_SECONDS", 0.0)
     assert u2capture.enabled(SERIAL)
-    assert connects == [SERIAL]
+    assert connects == [SERIAL, SERIAL]
     assert SERIAL not in u2capture._DEVICES
+
+
+def test_a_dead_server_is_reconnected_once_before_falling_back(monkeypatch) -> None:
+    monkeypatch.delenv(u2capture.BACKEND_ENV)
+    dead = FakeDevice(_hierarchy(APP), _hierarchy(APP))
+    alive = FakeDevice(_hierarchy(APP), _hierarchy(APP))
+
+    def killed(root_in_active: bool = False) -> str:
+        raise ConnectionError("server killed")
+
+    monkeypatch.setattr(dead, "dump_hierarchy", killed)
+    handles = [dead, alive]
+    connects: list[str] = []
+
+    def connect(serial: str) -> FakeDevice:
+        connects.append(serial)
+        return handles.pop(0)
+
+    monkeypatch.setattr(u2capture, "_connect", connect)
+
+    assert "Main" in u2capture.capture(SERIAL)
+
+    assert connects == [SERIAL, SERIAL]
+    assert u2capture._DEVICES[SERIAL] is alive
+    assert u2capture.enabled(SERIAL)
 
 
 def test_stock_fallback_releases_the_u2_server_first(monkeypatch) -> None:
