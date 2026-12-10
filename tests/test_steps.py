@@ -706,3 +706,43 @@ def test_match_modes_work_through_a_run_and_failures_name_the_mode(device) -> No
     device.current = "more"
     failed = _run([{"tap": "Dat", "match": "prefix"}])
     assert "2 targets match (prefix)" in failed["failures"][0]["reason"]
+
+
+def test_settle_fast_ends_an_unchanged_screen_after_the_quiet_span() -> None:
+    now = [0.0]
+    probes = [0]
+
+    def clock() -> float:
+        return now[0]
+
+    def probe() -> str:
+        probes[0] += 1
+        now[0] += 0.2
+        return "a"
+
+    assert steps.settle_fast(probe, "a", timeout=3.0, clock=clock) == ("a", "unchanged")
+    assert now[0] < 1.5
+    assert probes[0] >= 3
+
+
+def test_settle_fast_still_sees_a_change_that_arrives_inside_the_quiet_span() -> None:
+    now = [0.0]
+    seq = iter(["a", "a", "b", "b"])
+
+    def probe() -> str:
+        now[0] += 0.2
+        return next(seq)
+
+    assert steps.settle_fast(probe, "a", clock=lambda: now[0]) == ("b", "changed")
+
+
+def test_settle_fast_resets_the_quiet_span_when_the_screen_moves_and_returns() -> None:
+    now = [0.0]
+    seq = iter(["a", "a", "b", "a", "a", "a", "a"])
+
+    def probe() -> str:
+        now[0] += 0.2
+        return next(seq)
+
+    assert steps.settle_fast(probe, "a", clock=lambda: now[0]) == ("a", "unchanged")
+    assert next(seq, None) is None

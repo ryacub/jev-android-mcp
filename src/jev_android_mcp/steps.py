@@ -19,6 +19,7 @@ DEFAULT_WAIT_FOR_SECONDS = 5.0
 MAX_WAIT_FOR_SECONDS = 60.0
 SETTLE_TIMEOUT_SECONDS = 3.0
 SETTLE_POLL_SECONDS = 0.1
+SETTLE_QUIET_SECONDS = 0.5
 SCROLL_DIRECTIONS = ("up", "down", "left", "right")
 MATCH_MODES = ("exact", "prefix", "regex")
 MATCH_KINDS = frozenset({"tap", "type", "scroll_until", "expect", "expect_absent", "wait_for"})
@@ -325,22 +326,34 @@ def settle_fast(
     before: str,
     timeout: float = SETTLE_TIMEOUT_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    quiet: float = SETTLE_QUIET_SECONDS,
 ) -> tuple[str, str]:
     """Like settle, on cheap probes with no sleep; each probe itself waits for idle.
 
-    Returns the last probe and "changed", "unstable" or "unchanged".
+    Returns the last probe and "changed", "unstable" or "unchanged". A screen that
+    still equals `before` after at least three probes spanning `quiet` seconds ends
+    as "unchanged" without waiting out the timeout.
     """
 
-    deadline = clock() + timeout
+    started = clock()
+    deadline = started + timeout
     previous: str | None = None
-    current = before
+    same_since: float | None = None
+    same_count = 0
     while True:
         current = probe()
+        now = clock()
         if current != before:
+            same_since, same_count = None, 0
             if previous == current:
                 return current, "changed"
             previous = current
         else:
             previous = None
-        if clock() >= deadline:
+            if same_since is None:
+                same_since = now
+            same_count += 1
+            if same_count >= 3 and now - same_since >= quiet:
+                return current, "unchanged"
+        if now >= deadline:
             return current, "unstable" if current != before else "unchanged"
