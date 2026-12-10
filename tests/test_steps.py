@@ -1,8 +1,9 @@
+import json
 from dataclasses import dataclass, field
 
 import pytest
 
-from jev_android_mcp import server, steps
+from jev_android_mcp import crash, server, steps
 from jev_android_mcp.adb import AdbError
 from jev_android_mcp.models import Observation
 from jev_android_mcp.state import parse_observation
@@ -66,10 +67,21 @@ class ScriptedClient:
     )
     dumpsys: int = 0
     probes: int = 0
+    logcat_text: str = ""
+    resumed: str = ""
+    crash_reads: int = 0
 
     def activity_dump(self) -> str:
         self.dumpsys += 1
-        return ""
+        return self.resumed
+
+    def device_time(self) -> str:
+        return "1000.000"
+
+    def crash_log(self, since: str) -> str:
+        self.crash_reads += 1
+        assert since == "1000.000"
+        return self.logcat_text
 
     def ui_probe(self) -> str | None:
         if not self.fast:
@@ -540,11 +552,11 @@ def test_fast_settle_probes_then_takes_one_full_capture(device) -> None:
 def test_pinned_window_is_checked_once_per_run_and_after_back(device) -> None:
     device.fast = True
     _run([{"tap": "More"}, {"tap": "Settings"}, {"expect": "Back up"}])
-    assert device.dumpsys == 1
+    assert device.dumpsys == 1 + 1  # one pinned check, one crash check at the end
     device.dumpsys = 0
     device.current = "settings"
     _run([{"back": True}, {"tap": "More"}])
-    assert device.dumpsys == 2
+    assert device.dumpsys == 2 + 1
 
 
 def test_max_swipes_overrides_the_bound(device) -> None:
@@ -746,3 +758,109 @@ def test_settle_fast_resets_the_quiet_span_when_the_screen_moves_and_returns() -
 
     assert steps.settle_fast(probe, "a", clock=lambda: now[0]) == ("a", "unchanged")
     assert next(seq, None) is None
+
+
+FATAL = """\
+12-09 21:00:00.100  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main
+12-09 21:00:00.100  4242  4242 E AndroidRuntime: Process: com.example.reader, PID: 4242
+12-09 21:00:00.100  4242  4242 E AndroidRuntime: java.lang.IllegalStateException: boom
+12-09 21:00:00.100  4242  4242 E AndroidRuntime: \tat com.example.Reader.open(Reader.kt:12)
+12-09 21:00:00.100  4242  4242 E AndroidRuntime: \tat android.os.Handler.dispatch(Handler.java:1)
+"""
+OTHER_APP = FATAL.replace("com.example.reader", "com.other.app")
+ANR = (
+    "12-09 21:00:01.000   900   950 E ActivityManager: "
+    "ANR in com.example.reader (com.example.reader/.Main)\n"
+)
+RESUMED_CRASH = (
+    "  topResumedActivity=ActivityRecord{1 u0 "
+    "com.example.reader/eu.kanade.tachiyomi.crash.CrashActivity t9}\n"
+)
+
+
+def test_parse_crashes_reads_a_fatal_exception_for_a_configured_package() -> None:
+    found = crash.parse_crashes(FATAL, {PACKAGE})
+    assert found == [
+        {
+            "package": PACKAGE,
+            "exception": "java.lang.IllegalStateException: boom",
+            "first_frame": "com.example.Reader.open(Reader.kt:12)",
+        }
+    ]
+
+
+def test_parse_crashes_skips_other_packages_and_reads_anrs() -> None:
+    assert crash.parse_crashes(OTHER_APP, {PACKAGE}) == []
+    anr = crash.parse_crashes(OTHER_APP + ANR, {PACKAGE})
+    assert [a["exception"] for a in anr] == ["ANR in com.example.reader (com.example.reader/.Main)"]
+
+
+def test_parse_crashes_is_bounded_and_deduplicated() -> None:
+    assert len(crash.parse_crashes(FATAL * 5, {PACKAGE})) == 1
+    many = "".join(
+        FATAL.replace("boom", f"boom{i}" + "x" * 900) for i in range(6)
+    )
+    found = crash.parse_crashes(many, {PACKAGE})
+    assert len(found) == 3
+    assert all(len(json.dumps(item)) <= 400 for item in found)
+
+
+def test_crash_activity_entry_needs_the_app_and_the_crash_class() -> None:
+    entry = crash.crash_activity_entry(RESUMED_CRASH, {PACKAGE})
+    assert entry is not None and "CrashActivity" in entry["exception"]
+    assert crash.crash_activity_entry(RESUMED_CRASH, {"com.other"}) is None
+    main = RESUMED_CRASH.replace("crash.CrashActivity", "ui.main.MainActivity")
+    assert crash.crash_activity_entry(main, {PACKAGE}) is None
+
+
+def test_a_clean_run_reads_the_crash_log_once_and_reports_no_crashes(device) -> None:
+    result = _run([{"tap": "More"}, {"expect": "Settings"}])
+    assert result["status"] == "completed"
+    assert result["crashes"] == []
+    assert device.crash_reads == 1
+
+
+def test_a_crash_after_the_last_step_marks_the_run_crashed(device) -> None:
+    device.logcat_text = FATAL
+    result = _run([{"tap": "More"}])
+    assert result["status"] == "crashed"
+    assert result["crashes"][0]["exception"].startswith("java.lang.IllegalState")
+
+
+def test_a_failed_step_checks_the_log_and_stops_the_run_on_a_crash(device) -> None:
+    device.logcat_text = FATAL
+    result = _run([{"tap": "Nope"}, {"tap": "More"}, {"expect": "Settings"}], stop_on_failure=False)
+    assert result["status"] == "crashed"
+    assert [s["status"] for s in result["steps"]] == ["crashed", "skipped", "skipped"]
+    assert device.crash_reads == 1
+
+
+def test_a_failed_step_without_a_crash_stays_failed(device) -> None:
+    result = _run([{"tap": "Nope"}])
+    assert result["status"] == "failed"
+    assert result["crashes"] == []
+    assert device.crash_reads == 1
+
+
+def test_the_crash_screen_stops_the_run_at_its_step(device) -> None:
+    device.screens = {**SCREENS, "more": [Item("Whoops!", 100, kind="text")]}
+    device.resumed = RESUMED_CRASH
+    result = _run([{"tap": "More"}, {"expect": "Settings"}])
+    assert [s["status"] for s in result["steps"]] == ["crashed", "skipped"]
+    assert result["status"] == "crashed"
+    assert "CrashActivity" in result["crashes"][0]["exception"]
+
+
+def test_android_act_reports_a_crash(device) -> None:
+    server._observe()
+    observation = server._OBSERVATIONS["emulator-5554"]
+    action = next(a for a in observation.actions if a.label == "More")
+    device.logcat_text = FATAL
+    result = server.android_act(observation.observation_id, action.id, wait_seconds=0)
+    assert result["status"] == "crashed"
+    assert result["crashes"][0]["package"] == PACKAGE
+    device.logcat_text = ""
+    server._observe()
+    observation = server._OBSERVATIONS["emulator-5554"]
+    ok = server.android_act(observation.observation_id, observation.actions[0].id, wait_seconds=0)
+    assert ok["status"] == "completed" and ok["crashes"] == []

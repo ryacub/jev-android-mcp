@@ -23,6 +23,12 @@ class FakeClient:
     def activity_dump(self) -> str:
         return self.activities
 
+    def device_time(self) -> str:
+        return "1000.000"
+
+    def crash_log(self, since: str) -> str:
+        return ""
+
     def ui_hierarchy_xml(self, timeout: float = 30.0, exclude: Bounds | None = None) -> str:
         self.excluded = exclude
         screen = self.screens.pop(0) if len(self.screens) > 1 else (self.screens or [XML])[0]

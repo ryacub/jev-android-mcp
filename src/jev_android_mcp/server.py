@@ -15,6 +15,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from jev_android_mcp import crash as crash_module
 from jev_android_mcp import steps as steps_module
 from jev_android_mcp.adb import AdbClient, AdbError
 from jev_android_mcp.agent import completion_oracle_for_goal, run_jev
@@ -349,6 +350,53 @@ def _next_observation(client: AdbClient) -> dict[str, Any] | None:
     return _observation_payload(_remember(observation)) | {
         "_timings_ms": {"capture_ms": capture_ms, "parse_ms": parse_ms}
     }
+
+
+class _CrashWatch:
+    """Notice a crash or ANR of a configured app during one run.
+
+    The start marker costs one `date` call. Each check reads the crash log once
+    and the activity dump once, so call it at the end of a run, after a failure,
+    or when the screen suggests a crash.
+    """
+
+    def __init__(self, client: AdbClient) -> None:
+        self.client = client
+        self.crashes: list[dict[str, str]] = []
+        try:
+            self.since: str | None = client.device_time()
+        except AdbError as exc:
+            LOGGER.warning("Crash detection has no start marker: %s", exc)
+            self.since = None
+
+    def check(self) -> bool:
+        packages = _allowed_packages()
+        found: list[dict[str, str]] = []
+        if self.since is not None:
+            try:
+                found = crash_module.parse_crashes(self.client.crash_log(self.since), packages)
+            except AdbError as exc:
+                LOGGER.warning("Unable to read the crash log: %s", exc)
+        try:
+            screen = crash_module.crash_activity_entry(self.client.activity_dump(), packages)
+        except AdbError:
+            screen = None
+        if screen is not None and len(found) < crash_module.MAX_CRASHES:
+            found.append(screen)
+        self.crashes = found
+        return bool(found)
+
+    @staticmethod
+    def suspicious(observation: Observation) -> bool:
+        """Return whether the screen is the crash screen or the launcher after the app left."""
+
+        return (
+            observation.package in crash_module.LAUNCHER_PACKAGES
+            or crash_module.CRASH_SCREEN_TEXT in steps_module.visible_labels(observation)
+        )
+
+    def summary(self) -> str:
+        return "; ".join(c["exception"] for c in self.crashes)
 
 
 class _Session:
@@ -715,20 +763,29 @@ def android_act(
     {"move": [0.967, 0.95], "ms": 3000}, {"up": true}].
     """
 
-    result = _act(
-        observation_id,
-        action_id,
-        text,
-        scroll_direction,
-        wait_seconds,
-        serial,
-        drag_from,
-        drag_to,
-        drag_ms,
-        gesture,
-        toast_timeout_seconds,
-    )
-    return result | {"next_observation": _shape(result["next_observation"], detail)}
+    watch = _CrashWatch(_client(serial))
+    try:
+        result = _act(
+            observation_id,
+            action_id,
+            text,
+            scroll_direction,
+            wait_seconds,
+            serial,
+            drag_from,
+            drag_to,
+            drag_ms,
+            gesture,
+            toast_timeout_seconds,
+        )
+    except (AdbError, ValueError) as exc:
+        if watch.check():
+            raise type(exc)(f"{exc}; the app crashed: {watch.summary()}") from exc
+        raise
+    result = result | {"next_observation": _shape(result["next_observation"], detail)}
+    if watch.check():
+        return result | {"status": "crashed", "crashes": watch.crashes}
+    return result | {"crashes": []}
 
 
 @mcp.tool(
@@ -967,11 +1024,13 @@ def _run_parsed(
     stop_on_failure: bool,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    watch = _CrashWatch(client)
     session = _Session(client)
     observation = session.capture_checked()
     results: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     halted = False
+    checked_last = False
     for i, (raw, step) in enumerate(zip(steps, parsed, strict=True)):
         if halted:
             results.append({"i": i, "step": raw, "status": "skipped", "ms": 0})
@@ -1001,11 +1060,24 @@ def _run_parsed(
                 observation = session.capture_checked()
             except AdbError:
                 stop = True
+        checked_last = False
+        if entry["status"] == "failed" or (
+            entry["status"] == "ok" and entry.get("ui") and watch.suspicious(observation)
+        ):
+            checked_last = True
+            if watch.check():
+                entry["status"] = "crashed"
+                stop = True
         entry["ms"] = round((time.perf_counter() - step_started) * 1000)
         results.append(entry)
         halted = stop
+    crashed = bool(watch.crashes)
+    if not crashed and not checked_last:
+        crashed = watch.check()
+    status = "crashed" if crashed else "failed" if failures else "completed"
     return {
-        "status": "failed" if failures else "completed",
+        "status": status,
+        "crashes": watch.crashes,
         "steps": results,
         "failures": failures,
         "total_ms": round((time.perf_counter() - started) * 1000),
@@ -1043,8 +1115,10 @@ def android_steps(
     After each input the call waits until the screen changes and holds still, 3 s at
     most. animations="off" sets the system animation scales to 0 for the call and
     restores them afterwards. A package outside ANDROID_APP_PACKAGE always stops the
-    run. Returns the per-step status and time, the failures, and the final observation, which
-    android_act accepts.
+    run. Returns the per-step status and time, the failures, `crashes`, and the final
+    observation, which android_act accepts. If a configured app crashed or hit an
+    ANR during the run, `crashes` lists up to 3 {package, exception, first_frame}
+    entries, the status is "crashed", and the run stops at the step where it showed.
     """
 
     return _run_steps(steps, serial, detail, stop_on_failure, animations)

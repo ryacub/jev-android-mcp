@@ -381,6 +381,38 @@ class AdbClient:
             self.shell("settings", "put", "system", "accelerometer_rotation", "0")
             return self.shell("settings", "put", "system", "user_rotation", user_rotation)
 
+    def device_time(self) -> str:
+        """Return the device clock as epoch seconds, the marker for `crash_log`."""
+
+        stamp = self.shell("date", "+%s.%N", timeout=10.0).strip()
+        if not re.fullmatch(r"\d+\.\d+", stamp):
+            raise AdbError(f"Unexpected device time: {stamp[:40]}")
+        return stamp[: stamp.index(".") + 4]
+
+    def crash_log(self, since: str) -> str:
+        """Return crash-buffer and ActivityManager error lines logged since `since`."""
+
+        if not re.fullmatch(r"\d+\.\d+", since):
+            raise AdbError("since must be a device_time() value")
+        output = self.run(
+            (
+                "logcat",
+                "-b",
+                "crash",
+                "-b",
+                "system",
+                "-d",
+                "-T",
+                since,
+                "AndroidRuntime:E",
+                "ActivityManager:E",
+                "*:S",
+            ),
+            timeout=30.0,
+        )
+        output = _SENSITIVE_LOG_RE.sub(r"\1[REDACTED]", output)
+        return _BEARER_RE.sub(r"\1[REDACTED]", output)
+
     def logcat(self, package: str, lines: int = 100) -> str:
         """Return a bounded logcat tail for the target package process."""
 
